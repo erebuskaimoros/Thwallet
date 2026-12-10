@@ -101,12 +101,12 @@ class LocalStorageManager(
     private val UI_STATS_ENABLED = "ui_stats_enabled"
     private val LAST_MIGRATION_VERSION = "last_migration_version"
     private val ENABLED_PAID_ACTIONS = "enabled_paid_actions"
-    private val USWAP_SUSPENSIONS = "uswap_suspensions"
-    private val USWAP_SUSPENSIONS_SYNC_TIME = "uswap_suspensions_sync_time"
-    private val USWAP_EXECUTION_TYPES = "uswap_execution_types"
-    private val USWAP_ROUTE_SCORES = "uswap_route_scores"
-    private val PRIVATE_SEND_PROVIDER_IDS = "private_send_provider_ids"
-    private val PRIVATE_SEND_PROVIDER_IDS_SYNC_TIME = "private_send_provider_ids_sync_time"
+    private val USWAP_SUSPENSIONS = "uswap_suspensions_tcv3"
+    private val USWAP_SUSPENSIONS_SYNC_TIME = "uswap_suspensions_sync_time_tcv3"
+    private val USWAP_EXECUTION_TYPES = "uswap_execution_types_tcv3"
+    private val USWAP_ROUTE_SCORES = "uswap_route_scores_tcv3"
+    private val PRIVATE_SEND_PROVIDER_IDS = "private_send_provider_ids_tcv3"
+    private val PRIVATE_SEND_PROVIDER_IDS_SYNC_TIME = "private_send_provider_ids_sync_time_tcv3"
 
     private val coroutineScope = CoroutineScope(Dispatchers.Default)
     private val _utxoExpertModeEnabledFlow = MutableStateFlow(preferences.getBoolean(UTXO_EXPERT_MODE, false))

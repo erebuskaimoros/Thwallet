@@ -72,7 +72,7 @@ interface IMultiSwapProvider {
         SwapCommitment(finalQuote, finalQuote.providerSwapId)
 
     /** Reports the broadcast inbound tx hash to the provider's backend. Best-effort. */
-    suspend fun reportInboundTxHash(providerSwapId: String, txHash: String) = Unit
+    suspend fun reportInboundTxHash(providerSwapId: String, txHash: String, sessionId: String? = null) = Unit
 
     companion object {
         val DEFAULT_SLIPPAGE: BigDecimal = BigDecimal("1")

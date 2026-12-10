@@ -12,6 +12,8 @@ import io.horizontalsystems.walletkit.core.adapters.MoneroAdapter
 import io.horizontalsystems.walletkit.core.adapters.toMoneroSeed
 import io.horizontalsystems.walletkit.core.chain.ChainKeyRow
 import io.horizontalsystems.walletkit.core.chain.ChainPlugin
+import io.horizontalsystems.walletkit.core.chain.NodeError
+import io.horizontalsystems.walletkit.core.chain.switchNodeForSend
 import io.horizontalsystems.walletkit.core.managers.MoneroBirthdayProvider
 import io.horizontalsystems.walletkit.core.managers.MoneroNodeManager
 import io.horizontalsystems.walletkit.core.managers.RestoreSettings
@@ -113,8 +115,17 @@ class MoneroChainPlugin(
                 MoneroNodeManager.NodePingResult(it.serialized, it.isValid, it.responseTime)
             }
         }
-        nodeManager.autoSelectFastestNodeOnStartup()
+        // Auto-Select: probe only when Monero is in use. The pinger is set either way: the
+        // node settings screen and a wallet added later need it.
+        nodeManager.repickNodeOnStartup(::isInUseAtStartup)
     }
+
+    override fun classifyNodeError(error: Throwable): NodeError? = moneroNodeError(error)
+
+    override val switchesNodeForSend: Boolean = true
+
+    override suspend fun failoverForSend(token: Token): String? =
+        switchNodeForSend(token) { moneroNodeManager().switchAwayFromNode()?.name }
 
     override suspend fun onEnterForeground() = reselectFastestIfUnsynced(retryIfNoSwitch = false)
 
@@ -142,9 +153,8 @@ class MoneroChainPlugin(
         // walletReloadTrigger. The manager guards with a mutex, so overlapping calls collapse.
         reselectScope.launch {
             try {
-                val switched = moneroNodeManager().reselectFastestNode()
-                if (!switched && retryIfNoSwitch && hasUnsyncedWallet()) {
-                    moneroNodeManager().retryCurrentNode()
+                moneroNodeManager().reselectFastestNode {
+                    if (retryIfNoSwitch && hasUnsyncedWallet()) moneroNodeManager().retryCurrentNode()
                 }
             } catch (e: CancellationException) {
                 throw e

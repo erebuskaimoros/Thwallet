@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.modules.multiswap.providers
 
+import io.horizontalsystems.bitcoincore.transactions.scripts.ScriptType
 import io.horizontalsystems.marketkit.models.BlockchainType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +32,23 @@ class USwapDogecoinTest {
         assertNull(data.minimumSendAmount)
         assertFalse(data.changeToFirstInput)
         assertTrue(data.utxoFilters.isEmpty())
+    }
+
+    @Test
+    fun `dogecoin vault deposit restricts utxos to legacy p2pkh only`() {
+        val dogeFilters = vaultDepositUtxoFilters(BlockchainType.Dogecoin)
+        assertEquals(listOf(ScriptType.P2PKH), dogeFilters.scriptTypes)
+        assertEquals(10, dogeFilters.maxOutputsCountForInputs)
+
+        val btcFilters = vaultDepositUtxoFilters(BlockchainType.Bitcoin)
+        assertEquals(listOf(ScriptType.P2PKH, ScriptType.P2WPKHSH, ScriptType.P2WPKH), btcFilters.scriptTypes)
+        assertEquals(10, btcFilters.maxOutputsCountForInputs)
+    }
+
+    @Test
+    fun `dogecoin memo rides op_return and delivers publicly on chain`() {
+        assertTrue(BlockchainType.Dogecoin.memoRidesOpReturn)
+        assertEquals(MemoDelivery.OnChainPublic, BlockchainType.Dogecoin.memoDelivery)
     }
 
     @Test(expected = IllegalArgumentException::class)

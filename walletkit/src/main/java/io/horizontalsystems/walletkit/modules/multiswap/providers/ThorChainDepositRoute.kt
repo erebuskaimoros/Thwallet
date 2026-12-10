@@ -1,6 +1,8 @@
 package io.horizontalsystems.walletkit.modules.multiswap.providers
 
+import io.horizontalsystems.walletkit.modules.multiswap.ThorChainSwapMemo
 import io.horizontalsystems.walletkit.modules.multiswap.providers.UnstoppableAPI.Response.Execution
+import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.marketkit.models.Token
 import io.horizontalsystems.marketkit.models.TokenType
 import java.math.BigDecimal
@@ -17,6 +19,39 @@ object ThorChainDepositRoute {
     const val COSMOS_MEMO_DELIVERY = "cosmos_memo"
 
     fun isVaultDeposit(execution: Execution?): Boolean = execution?.method == METHOD
+
+    /**
+     * Vault-settled providers ([UProvider.ThorChain], [UProvider.Maya]) must settle previews via
+     * [METHOD]. Refusing a missing or different execution method prevents a compromised response
+     * from downgrading a THORChain / Maya route to `transfer` or `signed_transaction` and
+     * bypassing memo, router, and calldata validation.
+     */
+    fun requireVaultDeposit(provider: UProvider, execution: Execution?) {
+        if (provider != UProvider.ThorChain && provider != UProvider.Maya) return
+        if (execution == null) {
+            throw IllegalStateException("${provider.id} preview returned no execution")
+        }
+        if (execution.method != METHOD) {
+            throw IllegalStateException("${provider.id} preview returned unexpected execution method: ${execution.method}")
+        }
+    }
+
+    /**
+     * A vault deposit's memo is what routes the outbound leg on THORChain / Maya. Refuse a
+     * `thorchain_deposit` route whose memo is missing or names a different destination than
+     * [expectedDestination], so a corrupted or hostile aggregator response cannot redirect funds.
+     * Routes of any other method pass untouched.
+     */
+    fun requireMemoDestination(
+        execution: Execution,
+        expectedDestination: String,
+        destinationChain: BlockchainType,
+    ) {
+        if (execution.method != METHOD) return
+        val memo = execution.memo?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("No THORChain deposit memo")
+        ThorChainSwapMemo.requireDestination(memo, expectedDestination, destinationChain)
+    }
 
     /**
      * A vault deposit must reach the vault: either the router's depositWithExpiry (native and

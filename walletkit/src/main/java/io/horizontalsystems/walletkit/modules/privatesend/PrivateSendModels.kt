@@ -49,6 +49,7 @@ data class PrivateSendPreview(
     // Seconds; null just omits the "estimated arrival" row.
     val estimatedTime: Long?,
     val previewedAt: Long,
+    val sessionId: String? = null,
 ) {
     // The route's cost, NOT `depositAmount - amountOut`: the gap up to `depositAmount` is a
     // refundable deposit ceiling, not a price. With `minSellAmount` unknown this over-states
@@ -122,6 +123,7 @@ sealed class PrivateSendError : Exception() {
     // shown briefly by the confirmation screen, which then loads a fresh preview.
     object RateChanged : PrivateSendError()
     object PreviewExpired : PrivateSendError()
+    object AddressBlacklisted : PrivateSendError()
     // Every internal/protocol failure: each is a "we could not set this up" from the user's
     // side, and naming the internals would leak route detail without helping them act.
     class CommitFailed(override val cause: Throwable? = null) : PrivateSendError()

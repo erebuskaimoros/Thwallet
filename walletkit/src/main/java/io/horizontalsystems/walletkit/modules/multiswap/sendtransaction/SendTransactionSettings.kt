@@ -20,11 +20,17 @@ abstract class SendTransactionSettings {
     class Xrp : SendTransactionSettings()
     class Near : SendTransactionSettings()
     class Ton : SendTransactionSettings()
-    class Zcash : SendTransactionSettings()
+    data class Zcash(val feeRate: Int? = null) : SendTransactionSettings() {
+        override val networkFee: SwapNetworkFee?
+            get() = feeRate?.let { SwapNetworkFee.Utxo(it) }
+    }
     class Monero : SendTransactionSettings()
     class Thorchain : SendTransactionSettings()
     class Zano : SendTransactionSettings()
-    class Solana : SendTransactionSettings()
+    data class Solana(val computeUnitPrice: Int? = null) : SendTransactionSettings() {
+        override val networkFee: SwapNetworkFee?
+            get() = computeUnitPrice?.let { SwapNetworkFee.Solana(it) }
+    }
 }
 
 /** A fee setting in the units the chain prices transactions with. */
@@ -37,4 +43,7 @@ sealed class SwapNetworkFee {
 
     /** UTXO fee rate, in sat/vB. */
     data class Utxo(val feeRate: Int) : SwapNetworkFee()
+
+    /** Solana priority fee, in micro-lamports per compute unit. */
+    data class Solana(val computeUnitPrice: Int) : SwapNetworkFee()
 }

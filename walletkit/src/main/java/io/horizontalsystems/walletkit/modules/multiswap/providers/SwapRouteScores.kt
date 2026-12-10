@@ -16,7 +16,7 @@ data class SwapRouteScores(
     companion object {
         fun from(responses: List<UnstoppableAPI.Response.Provider>) = SwapRouteScores(
             responses
-                .filter { !it.amlPolicy.isNullOrEmpty() }
+                .filter { it.quotes && !it.amlPolicy.isNullOrEmpty() }
                 .associate { SwapSuspensionIndex.serverId(it.provider) to it.amlPolicy!! },
         )
     }

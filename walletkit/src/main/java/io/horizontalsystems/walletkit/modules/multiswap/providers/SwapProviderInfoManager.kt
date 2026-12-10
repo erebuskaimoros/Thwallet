@@ -3,7 +3,6 @@ package io.horizontalsystems.walletkit.modules.multiswap.providers
 import android.util.Log
 import com.google.gson.Gson
 import io.horizontalsystems.walletkit.core.ILocalStorage
-import io.horizontalsystems.walletkit.core.managers.APIClient
 import io.horizontalsystems.walletkit.core.providers.IAppConfigProvider
 import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.marketkit.models.Token
@@ -18,10 +17,7 @@ class SwapProviderInfoManager(
     appConfigProvider: IAppConfigProvider,
     private val localStorage: ILocalStorage,
 ) {
-    private val unstoppableAPI = APIClient.build(
-        appConfigProvider.uswapApiBaseUrl,
-        mapOf("x-api-key" to appConfigProvider.uswapApiKey),
-    ).create(UnstoppableAPI::class.java)
+    private val unstoppableAPI: UnstoppableAPI = USwapApiClient.get(appConfigProvider)
 
     private val gson = Gson()
     private val fetchMutex = Mutex()
@@ -97,20 +93,28 @@ class SwapProviderInfoManager(
             if (!needed()) return
 
             try {
-                val responses = unstoppableAPI.providers()
+                val responses = USwapApiClient.executeWithRetry(
+                    operation = "providers",
+                    maxAttempts = 3,
+                ) {
+                    unstoppableAPI.providers()
+                }
 
                 // Suspended providers stay in the metadata cache: a swap made before the
-                // suspension still needs its refund contacts.
-                cache = responses.associateBy { it.provider.uppercase() }
+                // suspension still needs its refund contacts. Rows missing `provider` are skipped
+                // so a malformed entry cannot fail the whole sync.
+                val byId = index(responses)
+                val validResponses = byId.values.toList()
+                cache = byId
 
-                val index = SwapSuspensionIndex.from(responses)
+                val index = SwapSuspensionIndex.from(validResponses)
                 _suspensionsFlow.value = index
 
-                val types = SwapExecutionTypes.from(responses)
+                val types = SwapExecutionTypes.from(validResponses)
                 executionTypes = types
                 localStorage.uSwapExecutionTypes = gson.toJson(types)
 
-                val scores = SwapRouteScores.from(responses)
+                val scores = SwapRouteScores.from(validResponses)
                 _routeScoresFlow.value = scores
                 localStorage.uSwapRouteScores = gson.toJson(scores)
 
@@ -156,13 +160,14 @@ class SwapProviderInfoManager(
         executionTypes.deliversShieldedZcash(providerId) && !tokenIn.blockchainType.memoRidesOpReturn
 
     /**
-     * Whether a ZEC recipient for this swap must be a transparent address: neither the provider
-     * (by execution type) nor the selected route itself delivers to a shielded receiver.
+     * Whether a ZEC recipient for this swap must be a transparent address.
+     *
+     * THORChain (`THORCHAIN` / `u_THORCHAIN`) always pays transparent/TEX ZEC addresses only.
+     * For other providers, route-level `addressRules.destination` from `/v3/rate` takes precedence
+     * whenever present; otherwise falls back to the provider's cached execution-type policy.
      */
     fun zcashTransparentRecipientOnly(providerId: String, swapQuote: SwapQuote): Boolean =
-        swapQuote.tokenOut.blockchainType == BlockchainType.Zcash &&
-            !USwapProvider.routeDeliversShieldedZcash(swapQuote) &&
-            !deliversShieldedZcash(providerId, swapQuote.tokenIn)
+        zcashTransparentRecipientOnly(providerId, swapQuote, executionTypes)
 
     private fun restoredRouteScores(): SwapRouteScores {
         val json = localStorage.uSwapRouteScores ?: return SwapRouteScores()
@@ -189,5 +194,27 @@ class SwapProviderInfoManager(
     companion object {
         private const val TAG = "SwapProviderInfoManager"
         private const val SYNC_INTERVAL = 60 * 60 * 1000L // 1 hour
+
+        /** The rows by upper-cased id. A row without an id (Gson leaves an absent field null) is dropped, not thrown on. */
+        fun index(responses: List<UnstoppableAPI.Response.Provider>): Map<String, UnstoppableAPI.Response.Provider> =
+            responses.filter { !it.provider.isNullOrEmpty() }.associateBy { it.provider.uppercase() }
+
+        internal fun zcashTransparentRecipientOnly(
+            providerId: String,
+            swapQuote: SwapQuote,
+            executionTypes: SwapExecutionTypes,
+        ): Boolean {
+            if (swapQuote.tokenOut.blockchainType != BlockchainType.Zcash) return false
+
+            if (SwapSuspensionIndex.serverId(providerId) == UProvider.ThorChain.id) return true
+
+            USwapProvider.routeZcashDestinationAllowsUnified(swapQuote)?.let { allowsUnified ->
+                return !allowsUnified
+            }
+
+            val deliversShielded = executionTypes.deliversShieldedZcash(providerId) &&
+                !swapQuote.tokenIn.blockchainType.memoRidesOpReturn
+            return !deliversShielded
+        }
     }
 }

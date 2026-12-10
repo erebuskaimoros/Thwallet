@@ -20,6 +20,7 @@ import io.horizontalsystems.walletkit.modules.multiswap.history.SwapRecordManage
 import io.horizontalsystems.walletkit.modules.multiswap.history.SwapStatus
 import io.horizontalsystems.walletkit.modules.multiswap.providers.UnstoppableAPI
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.AbstractSendTransactionService
+import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.FeePriority
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionResult
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionServiceFactory
@@ -343,7 +344,7 @@ class CrossPayConfirmViewModel(
                 swapRecordManager.updateTransactionHash(recordId, txHash)
                 // Best-effort and off the critical path: funds have moved, so the screen must
                 // not wait on the report, and tracking resolves the payment without it.
-                App.swapSyncService.reportInboundTxHash(preview.provider, order.providerSwapId, txHash)
+                App.swapSyncService.reportInboundTxHash(preview.provider, order.providerSwapId, txHash, preview.sessionId)
             }
 
             // The recipient is a wallet-external address worth suggesting next time —
@@ -393,6 +394,7 @@ class CrossPayConfirmViewModel(
     private fun commitFailure(error: Throwable): SwapCommitFailure = when (error) {
         CrossPayError.RateChanged -> SwapCommitFailure.RateChanged
         CrossPayError.PreviewExpired -> SwapCommitFailure.RefreshRequired
+        CrossPayError.AddressBlacklisted -> SwapCommitFailure.AddressBlacklisted
         else -> SwapCommitFailure.Failed
     }
 
@@ -456,7 +458,7 @@ class CrossPayConfirmViewModel(
                 request = request,
                 chainSettings = chainSettings,
                 manager = CrossPayManager(),
-                sendTransactionService = SendTransactionServiceFactory.create(request.tokenIn),
+                sendTransactionService = SendTransactionServiceFactory.create(request.tokenIn, FeePriority.Priority),
                 currencyManager = App.currencyManager,
                 timerService = TimerService(),
                 swapRecordManager = App.swapRecordManager,

@@ -317,6 +317,7 @@ private fun errorText(context: android.content.Context, error: Throwable): Strin
     is CrossPayError.ProviderSuspended -> context.getString(R.string.CrossPay_ProviderSuspended)
     is CrossPayError.NetworkError -> context.getString(R.string.CrossPay_NetworkError)
     is CrossPayError.TokenUnsupported -> context.getString(R.string.CrossPay_TokenNotSupported)
+    is CrossPayError.AddressBlacklisted -> context.getString(R.string.Send_Address_ErrorMessage_BlacklistDetected_Description)
     is WatchAccountException -> context.getString(R.string.Hud_Text_ChangeWallet)
     else -> context.getString(R.string.CrossPay_CommitFailed)
 }

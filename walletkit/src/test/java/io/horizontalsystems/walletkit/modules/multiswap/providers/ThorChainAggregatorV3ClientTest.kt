@@ -1,0 +1,887 @@
+package io.horizontalsystems.walletkit.modules.multiswap.providers
+
+import io.horizontalsystems.bitcoincore.transactions.scripts.ScriptType
+import io.horizontalsystems.marketkit.models.Blockchain
+import io.horizontalsystems.marketkit.models.BlockchainType
+import io.horizontalsystems.marketkit.models.Coin
+import io.horizontalsystems.marketkit.models.Token
+import io.horizontalsystems.marketkit.models.TokenType
+import io.horizontalsystems.walletkit.modules.multiswap.SwapCommitFailedException
+import io.horizontalsystems.walletkit.modules.multiswap.SwapCommitFailure
+import io.horizontalsystems.walletkit.modules.multiswap.SwapFinalQuote
+import io.horizontalsystems.walletkit.modules.multiswap.SwapQuote
+import io.horizontalsystems.walletkit.modules.multiswap.SwapQuoteService
+import io.horizontalsystems.walletkit.modules.multiswap.history.PauseReason
+import io.horizontalsystems.walletkit.modules.multiswap.history.SwapInfoViewModel
+import io.horizontalsystems.walletkit.modules.multiswap.history.SwapStatus
+import io.horizontalsystems.walletkit.modules.multiswap.history.SwapSyncService
+import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
+import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionSettings
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import okhttp3.Headers
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import retrofit2.HttpException
+import java.math.BigDecimal
+
+class ThorChainAggregatorV3ClientTest {
+
+    private val eth = Token(Coin("ethereum", "Ethereum", "ETH"), Blockchain(BlockchainType.Ethereum, "Ethereum", null), TokenType.Native, 18)
+    private val usdc = Token(
+        Coin("usd-coin", "USD Coin", "USDC"),
+        Blockchain(BlockchainType.Ethereum, "Ethereum", null),
+        TokenType.Eip20("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+        6,
+    )
+    private val xlm = Token(Coin("stellar", "Stellar", "XLM"), Blockchain(BlockchainType.Stellar, "Stellar", null), TokenType.Native, 7)
+    private val yxlm = Token(
+        Coin("yxlm", "yXLM", "yXLM"),
+        Blockchain(BlockchainType.Stellar, "Stellar", null),
+        TokenType.Asset("yXLM", "GARDNV3Q7YGT4AKSDF25LT32YSCCW4EV22Y2TV3I2PU2MMXJTEDL5T55"),
+        7,
+    )
+    private val soroban = Token(
+        Coin("soroban", "SOR", "SOR"),
+        Blockchain(BlockchainType.Stellar, "Stellar", null),
+        TokenType.Asset("SOR", "CB64D3G7SM2RTH6JSGG34DDTFTQ5CFDKVDZJZSODMCX4NJ2HV2KN7OHT"),
+        7,
+    )
+
+    // --- Batched /v3/rate ---
+
+    @Test
+    fun `groupRateBatches collapses catalog providers into one batch and raw EVM DEXes into one batch`() {
+        val fakeApi = FakeApi()
+        val catalogAssets = mapOf(
+            eth to "ETH.ETH",
+            usdc to "ETH.USDC-0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+        )
+        val thorChain = USwapProvider(UProvider.ThorChain, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val maya = USwapProvider(UProvider.Maya, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val near = USwapProvider(UProvider.Near, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val houdini = USwapProvider(UProvider.HoudiniPrivate, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+
+        val evmChains = setOf(BlockchainType.Ethereum)
+        val oneInch = USwapProvider(UProvider.OneInch, api = fakeApi).apply { seedForTesting(chains = evmChains) }
+        val barter = USwapProvider(UProvider.Barter, api = fakeApi).apply { seedForTesting(chains = evmChains) }
+        val uniswap = USwapProvider(UProvider.Uniswap, api = fakeApi).apply { seedForTesting(chains = evmChains) }
+        val pancake = USwapProvider(UProvider.PancakeSwap, api = fakeApi).apply { seedForTesting(chains = evmChains) }
+
+        val batches = USwapProvider.groupRateBatches(
+            listOf(thorChain, maya, near, houdini, oneInch, barter, uniswap, pancake),
+            eth,
+            usdc,
+        )
+
+        assertEquals(2, batches.size)
+        val catalogKey = USwapProvider.RateBatchKey(
+            sellAsset = "ETH.ETH",
+            buyAsset = "ETH.USDC-0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            chainId = null,
+        )
+        val evmDexKey = USwapProvider.RateBatchKey(
+            sellAsset = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            buyAsset = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            chainId = "1",
+        )
+        assertEquals(listOf(thorChain, maya, near, houdini), batches[catalogKey])
+        assertEquals(listOf(oneInch, barter, uniswap, pancake), batches[evmDexKey])
+    }
+
+    @Test
+    fun `fetchBatchQuotes sends one batched POST rate including u_THORCHAIN with shared X-Session-Id`() = runBlocking {
+        val capturedRequests = mutableListOf<Pair<UnstoppableAPI.Request.Rate, String?>>()
+        val fakeApi = object : FakeApi() {
+            override suspend fun rate(
+                request: UnstoppableAPI.Request.Rate,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Rate {
+                capturedRequests.add(request to sessionId)
+                return UnstoppableAPI.Response.Rate(
+                    routes = listOf(
+                        sampleRoute(provider = "THORCHAIN", expectedBuyAmount = "2520"),
+                        sampleRoute(provider = "MAYACHAIN", expectedBuyAmount = "2500"),
+                        sampleRoute(provider = "NEAR", expectedBuyAmount = "2510"),
+                    )
+                )
+            }
+        }
+        val catalogAssets = mapOf(eth to "ETH.ETH", usdc to "ETH.USDC-0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
+        val thorChain = USwapProvider(UProvider.ThorChain, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val maya = USwapProvider(UProvider.Maya, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val near = USwapProvider(UProvider.Near, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val batchKey = USwapProvider.RateBatchKey("ETH.ETH", "ETH.USDC-0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", null)
+
+        val quotes = USwapProvider.fetchBatchQuotes(
+            providers = listOf(thorChain, maya, near),
+            batchKey = batchKey,
+            tokenIn = eth,
+            tokenOut = usdc,
+            amountIn = BigDecimal.ONE,
+            sessionId = "session-uuid-123",
+            delayFn = {},
+        )
+
+        assertEquals(1, capturedRequests.size)
+        assertEquals(setOf("THORCHAIN", "MAYACHAIN", "NEAR"), capturedRequests.single().first.providers)
+        assertEquals("session-uuid-123", capturedRequests.single().second)
+        assertEquals(3, quotes.size)
+        assertEquals(setOf("u_THORCHAIN", "u_MAYACHAIN", "u_NEAR"), quotes.map { it.provider.id }.toSet())
+        val extra = quotes.first().swapQuote.extraData as USwapProvider.SwapQuoteExtraData
+        assertEquals("session-uuid-123", extra.sessionId)
+    }
+
+    // --- 404 providerErrors on /v3/rate ---
+
+    @Test
+    fun `executeRate parses HTTP 404 providerErrors without throwing`() = runBlocking {
+        val fakeApi = object : FakeApi() {
+            override suspend fun rate(
+                request: UnstoppableAPI.Request.Rate,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Rate {
+                throw httpException(
+                    code = 404,
+                    body = """{"providerErrors":[{"provider":"NEAR","error":"Amount too small","errorCode":"amountTooSmall","minimumAmount":0.01}]}""",
+                )
+            }
+        }
+
+        val response = USwapProvider.executeRate(
+            api = fakeApi,
+            request = UnstoppableAPI.Request.Rate("BTC.BTC", "ETH.ETH", "0.0001", BigDecimal.ONE, setOf("NEAR")),
+            delayFn = {},
+        )
+
+        assertTrue(response.routes.orEmpty().isEmpty())
+        assertEquals(1, response.providerErrors?.size)
+        assertEquals("amountTooSmall", response.providerErrors?.first()?.errorCode)
+        assertEquals(BigDecimal("0.01"), response.providerErrors?.first()?.minimumAmount)
+    }
+
+    // --- 429 Retry-After & 502/503/504 backoff ---
+
+    @Test
+    fun `executeWithRetry honors 429 Retry-After and 502 exponential backoff`() = runBlocking {
+        val delays = mutableListOf<Long>()
+        var attempts = 0
+
+        val result = USwapApiClient.executeWithRetry(
+            operation = "rate",
+            maxAttempts = 4,
+            baseDelayMs = 1_000L,
+            delayFn = { delays.add(it) },
+        ) {
+            attempts++
+            when (attempts) {
+                1 -> throw httpException(429, """{"message":"Too many requests"}""", mapOf("Retry-After" to "3"))
+                2 -> throw httpException(502, """{"message":"Bad gateway"}""")
+                else -> "ok"
+            }
+        }
+
+        assertEquals("ok", result)
+        assertEquals(3, attempts)
+        assertEquals(listOf(3_000L, 2_000L), delays)
+    }
+
+    // --- 409 in_progress & 502 idempotent commit retry ---
+
+    @Test
+    fun `commitWithRetry retries 409 in_progress and 502 with the exact same previewToken before marking consumed`() = runBlocking {
+        val receivedTokens = mutableListOf<String>()
+        val delays = mutableListOf<Long>()
+        val consumed = mutableSetOf<String>()
+        val inFlight = mutableSetOf<String>()
+
+        val fakeApi = object : FakeApi() {
+            override suspend fun commit(
+                request: UnstoppableAPI.Request.Commit,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Commit {
+                receivedTokens.add(request.previewToken)
+                return when (receivedTokens.size) {
+                    1 -> throw httpException(409, """{"status":"in_progress"}""")
+                    2 -> throw httpException(502, """{"message":"upstream timeout"}""")
+                    else -> UnstoppableAPI.Response.Commit(status = "ok", uuid = "order-uuid-1")
+                }
+            }
+        }
+
+        val commit = USwapProvider.commitWithRetry(
+            api = fakeApi,
+            previewToken = "tok-abc",
+            sessionId = "sess-1",
+            consumedTokens = consumed,
+            inFlightTokens = inFlight,
+            delayFn = { delays.add(it) },
+        )
+
+        assertEquals("order-uuid-1", commit.uuid)
+        assertEquals(listOf("tok-abc", "tok-abc", "tok-abc"), receivedTokens)
+        assertEquals(listOf(500L, 2_000L), delays)
+        assertTrue("tok-abc" in consumed)
+        assertTrue(inFlight.isEmpty())
+
+        // Subsequent commit of the already-completed token must fail with refresh_required.
+        val replayErr = assertThrows(UnstoppableAPI.CommitException::class.java) {
+            runBlocking {
+                USwapProvider.commitWithRetry(
+                    api = fakeApi,
+                    previewToken = "tok-abc",
+                    consumedTokens = consumed,
+                    inFlightTokens = inFlight,
+                    delayFn = {},
+                )
+            }
+        }
+        assertEquals("refresh_required", replayErr.status)
+    }
+
+    @Test
+    fun `commitWithRetry leaves previewToken unconsumed if retries exhaust on 409 in_progress`() = runBlocking {
+        val consumed = mutableSetOf<String>()
+        val inFlight = mutableSetOf<String>()
+        var attempts = 0
+
+        val fakeApi = object : FakeApi() {
+            override suspend fun commit(
+                request: UnstoppableAPI.Request.Commit,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Commit {
+                attempts++
+                throw httpException(409, """{"status":"in_progress"}""")
+            }
+        }
+
+        val thrown = runCatching {
+            USwapProvider.commitWithRetry(
+                api = fakeApi,
+                previewToken = "tok-retryable",
+                consumedTokens = consumed,
+                inFlightTokens = inFlight,
+                maxAttempts = 2,
+                delayFn = {},
+            )
+        }.exceptionOrNull()
+
+        assertTrue(thrown is UnstoppableAPI.CommitException)
+        assertEquals(2, attempts)
+        assertFalse("tok-retryable" in consumed)
+        assertTrue(inFlight.isEmpty())
+    }
+
+    // --- Transfer execution.amount honored on commit ---
+
+    @Test
+    fun `resolveCommittedTransferAmount honors execution amount down-adjustment and rejects increases`() {
+        // e.g. THORCHAIN_MEMOLESS encodes 5-digit reference by reducing amount slightly.
+        val adjusted = USwapProvider.resolveCommittedTransferAmount(
+            previewedAmountIn = BigDecimal("0.01"),
+            executionAmountRaw = "0.00999123",
+            commitSellAmount = BigDecimal("0.01"),
+        )
+        assertEquals(BigDecimal("0.00999123"), adjusted)
+
+        val fallbackCommit = USwapProvider.resolveCommittedTransferAmount(
+            previewedAmountIn = BigDecimal("1.0"),
+            executionAmountRaw = null,
+            commitSellAmount = BigDecimal("0.995"),
+        )
+        assertEquals(BigDecimal("0.995"), fallbackCommit)
+
+        val raised = assertThrows(SwapCommitFailedException::class.java) {
+            USwapProvider.resolveCommittedTransferAmount(
+                previewedAmountIn = BigDecimal("0.01"),
+                executionAmountRaw = "0.011",
+                commitSellAmount = null,
+            )
+        }
+        assertEquals(SwapCommitFailure.RateChanged, raised.failure)
+
+        assertThrows(IllegalStateException::class.java) {
+            USwapProvider.resolveCommittedTransferAmount(
+                previewedAmountIn = BigDecimal("0.01"),
+                executionAmountRaw = "0",
+                commitSellAmount = null,
+            )
+        }
+    }
+
+    // --- STELLAR_DEX, PANCAKESWAP_API, HOUDINI_PRIVATE & PrivateSend ---
+
+    @Test
+    fun `new TC v3 providers encode identifiers and policies accurately`() {
+        val stellar = USwapProvider(UProvider.StellarDex, api = FakeApi())
+        assertEquals("STELLAR_DEX", stellar.serverProviderId)
+        assertEquals("XLM.XLM", stellar.deriveIdentifier(xlm))
+        assertEquals("XLM.yXLM-GARDNV3Q7YGT4AKSDF25LT32YSCCW4EV22Y2TV3I2PU2MMXJTEDL5T55", stellar.deriveIdentifier(yxlm))
+        assertNull(stellar.deriveIdentifier(soroban))
+
+        val pancake = USwapProvider(UProvider.PancakeSwap, api = FakeApi())
+        assertEquals("PANCAKESWAP_API", pancake.serverProviderId)
+        assertEquals("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", pancake.deriveIdentifier(eth))
+        assertEquals("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", pancake.deriveIdentifier(usdc))
+
+        assertEquals("HOUDINI_PRIVATE", UProvider.HoudiniPrivate.id)
+        assertTrue(UProvider.HoudiniPrivate.supportsSimpleUtxoTransactions)
+        assertFalse(UProvider.HoudiniPrivate.acceptsUnifiedZcashRefund)
+
+        // PrivateSend is disabled cleanly when no provider has both privacy=basic and exactOutput=true.
+        assertTrue(MultiSwapProviderRegistry.confidentialProviders.isEmpty())
+        val houdiniEntry = UnstoppableAPI.Response.Provider(
+            provider = "HOUDINI_PRIVATE",
+            quotes = true,
+            executionType = "transfer",
+            exactOutput = false,
+            privacy = com.google.gson.JsonPrimitive("basic"),
+        )
+        assertTrue(houdiniEntry.isConfidential)
+        assertFalse(houdiniEntry.exactOutput)
+    }
+
+    // --- Tracking statuses, 6 PauseReasons, Leg.meta.refund ---
+
+    @Test
+    fun `SwapSyncService maps committing to Depositing, handles all 6 PauseReasons, and separates refund legs`() {
+        assertEquals(SwapStatus.Depositing, SwapSyncService.mapStatus(sampleTrack("committing")))
+        assertEquals(SwapStatus.Depositing, SwapSyncService.mapStatus(sampleTrack("not_started")))
+        assertEquals(SwapStatus.Depositing, SwapSyncService.mapStatus(sampleTrack("signed")))
+        assertEquals(SwapStatus.Completed, SwapSyncService.mapStatus(sampleTrack("completed")))
+        assertEquals(SwapStatus.ActionRequired, SwapSyncService.mapStatus(sampleTrack("action_required")))
+
+        assertEquals(PauseReason.OverdueWithFunds, PauseReason.fromApi("overdue_with_funds"))
+        assertEquals(PauseReason.Aml, PauseReason.fromApi("aml"))
+        assertEquals(PauseReason.Frozen, PauseReason.fromApi("frozen"))
+        assertEquals(PauseReason.KycRequired, PauseReason.fromApi("kyc_required"))
+        assertEquals(PauseReason.ProviderError, PauseReason.fromApi("provider_error"))
+        assertEquals(PauseReason.ManualReview, PauseReason.fromApi("manual_review"))
+        assertNull(PauseReason.fromApi("something_unknown"))
+
+        val trackWithRefundLeg = sampleTrack(
+            status = "completed",
+            legs = listOf(
+                UnstoppableAPI.Response.Track.Leg(
+                    type = "native_send",
+                    status = "completed",
+                    hash = "0xrefund",
+                    chainId = "1",
+                    fromAsset = "ETH.ETH",
+                    fromAmount = "0.1",
+                    fromAddress = "0xvault",
+                    toAsset = "BTC.BTC",
+                    toAmount = "0.01",
+                    toAddress = "bc1qdest",
+                    meta = UnstoppableAPI.Response.Track.Leg.LegMeta(refund = true),
+                ),
+                UnstoppableAPI.Response.Track.Leg(
+                    type = "native_send",
+                    status = "completed",
+                    hash = "0xpayout",
+                    chainId = "bitcoin",
+                    fromAsset = "BTC.BTC",
+                    fromAmount = "0.05",
+                    fromAddress = "bc1qvault",
+                    toAsset = "BTC.BTC",
+                    toAmount = "0.05",
+                    toAddress = "bc1qdest",
+                    meta = null,
+                ),
+            ),
+        )
+        assertEquals("0xpayout", SwapSyncService.extractOutboundHash(trackWithRefundLeg, SwapStatus.Completed))
+        assertEquals("0xrefund", SwapSyncService.extractOutboundHash(trackWithRefundLeg, SwapStatus.Refunded))
+    }
+
+    @Test
+    fun `SwapSyncService does not treat null toAsset and toAddress on inbound leg as outbound`() {
+        val partialTrack = UnstoppableAPI.Response.Track(
+            status = "pending",
+            type = "swap",
+            hash = "0xinbound",
+            chainId = "1",
+            fromAsset = "ETH.ETH",
+            fromAmount = "1",
+            fromAddress = "0xfrom",
+            toAsset = null,
+            toAmount = null,
+            toAddress = null,
+            legs = listOf(
+                UnstoppableAPI.Response.Track.Leg(
+                    type = "native_send",
+                    status = "pending",
+                    hash = "0xinbound",
+                    chainId = "1",
+                    fromAsset = "ETH.ETH",
+                    fromAmount = "1",
+                    fromAddress = "0xfrom",
+                    toAsset = null,
+                    toAmount = null,
+                    toAddress = null,
+                    meta = null,
+                ),
+            ),
+        )
+
+        assertEquals(SwapStatus.Depositing, SwapSyncService.mapStatus(partialTrack))
+        assertNull(SwapSyncService.extractOutboundHash(partialTrack, SwapStatus.Depositing))
+    }
+
+    // --- Batch failure isolation & quote timeout resilience ---
+
+    @Test
+    fun `fetchBatchQuotes isolates per-provider quote build failures inside a batch`() = runBlocking {
+        val fakeApi = object : FakeApi() {
+            override suspend fun rate(
+                request: UnstoppableAPI.Request.Rate,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Rate = UnstoppableAPI.Response.Rate(
+                routes = listOf(
+                    sampleRoute(provider = "ONEINCH", expectedBuyAmount = "2500"),
+                    sampleRoute(provider = "UNISWAP", expectedBuyAmount = "2490"),
+                ),
+            )
+        }
+
+        val oneInch = USwapProvider(UProvider.OneInch, api = fakeApi)
+        val uniswap = USwapProvider(UProvider.Uniswap, api = fakeApi)
+        val batches = USwapProvider.groupRateBatches(listOf(oneInch, uniswap), eth, usdc)
+        val (key, grouped) = batches.entries.single()
+
+        val quotes = USwapProvider.fetchBatchQuotes(
+            providers = grouped,
+            batchKey = key,
+            tokenIn = eth,
+            tokenOut = usdc,
+            amountIn = BigDecimal("1"),
+            sessionId = "sess-isolation",
+            quoteBuilder = { provider, route ->
+                if (provider === oneInch) {
+                    throw RuntimeException("simulated allowance RPC failure")
+                }
+                SwapQuote(
+                    amountOut = route.expectedBuyAmountOrZero,
+                    tokenIn = eth,
+                    tokenOut = usdc,
+                    amountIn = BigDecimal("1"),
+                    actionRequired = null,
+                    estimationTime = route.estimatedTime?.total,
+                )
+            },
+        )
+
+        assertEquals(1, quotes.size)
+        assertEquals(uniswap.id, quotes.single().provider.id)
+        assertEquals(BigDecimal("2490"), quotes.single().amountOut)
+    }
+
+    @Test
+    fun `SwapQuoteService fetchQuotes does not cancel sibling quotes on provider or batch timeout`() = runBlocking {
+        val hangingBatchApi = object : FakeApi() {
+            override suspend fun rate(
+                request: UnstoppableAPI.Request.Rate,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Rate {
+                delay(5_000L)
+                return UnstoppableAPI.Response.Rate(emptyList())
+            }
+        }
+        val fastBatchApi = object : FakeApi() {
+            override suspend fun rate(
+                request: UnstoppableAPI.Request.Rate,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Rate = UnstoppableAPI.Response.Rate(
+                routes = listOf(sampleRoute(provider = "LIFI", expectedBuyAmount = "2400")),
+            )
+        }
+
+        // OneInch (raw-address key) and LiFi (chain-code key) land in separate batches so one can
+        // time out while the other completes.
+        val hangingBatchProvider = USwapProvider(UProvider.OneInch, api = hangingBatchApi)
+        val fastBatchProvider = USwapProvider(UProvider.Lifi, api = fastBatchApi)
+        val hangingDirectProvider = FakeDirectProvider("hanging_direct") {
+            delay(5_000L)
+            SwapQuote(BigDecimal("9999"), eth, usdc, BigDecimal("1"), null, 60L)
+        }
+        val fastDirectProvider = FakeDirectProvider("fast_direct") {
+            SwapQuote(BigDecimal("2500"), eth, usdc, BigDecimal("1"), null, 60L)
+        }
+
+        val results = SwapQuoteService.fetchQuotes(
+            supportedProviders = listOf(
+                hangingBatchProvider,
+                fastBatchProvider,
+                hangingDirectProvider,
+                fastDirectProvider,
+            ),
+            tokenIn = eth,
+            tokenOut = usdc,
+            amountIn = BigDecimal("1"),
+            batchTimeoutMs = 50L,
+            directTimeoutMs = 50L,
+        )
+
+        assertEquals(listOf("fast_direct", fastBatchProvider.id), results.map { it.provider.id })
+        assertEquals(listOf(BigDecimal("2500"), BigDecimal("2400")), results.map { it.amountOut })
+    }
+
+    // --- ZEC addressRules enforcement on /v3/preview 200 ---
+
+    @Test
+    fun `enforcePreviewZcashDestinationRules rejects custom unified ZEC recipient returned by preview 200`() = runBlocking {
+        val transparentOnlyRules = UnstoppableAPI.Response.AddressRules(
+            destination = UnstoppableAPI.Response.AddressRule(
+                transparent = true,
+                tex = false,
+                unified = null,
+            ),
+        )
+        val previewRoute = sampleRoute("MAYACHAIN", "5").copy(addressRules = transparentOnlyRules)
+        var repreviewCalled = false
+
+        val thrown = runCatching {
+            USwapProvider.enforcePreviewZcashDestinationRules(
+                tokenOutBlockchainType = BlockchainType.Zcash,
+                hasCustomRecipient = true,
+                destination = "u1customunifiedrecipient",
+                previewRoute = previewRoute,
+                resolveOwnDestination = { "t1own" },
+                repreview = {
+                    repreviewCalled = true
+                    previewRoute
+                },
+            )
+        }.exceptionOrNull()
+
+        assertTrue(thrown is SwapError.TransparentZcashRequired)
+        assertFalse(repreviewCalled)
+    }
+
+    @Test
+    fun `enforcePreviewZcashDestinationRules re-previews own wallet with transparent address on preview 200`() = runBlocking {
+        val transparentOnlyRules = UnstoppableAPI.Response.AddressRules(
+            destination = UnstoppableAPI.Response.AddressRule(
+                transparent = true,
+                tex = false,
+                unified = null,
+            ),
+        )
+        val initialPreview = sampleRoute("MAYACHAIN", "5").copy(
+            previewToken = "tok-initial",
+            addressRules = transparentOnlyRules,
+        )
+        val retriedPreview = sampleRoute("MAYACHAIN", "4.99").copy(
+            previewToken = "tok-transparent",
+            addressRules = transparentOnlyRules,
+        )
+        val repreviewedDestinations = mutableListOf<String>()
+
+        val (finalRoute, finalDestination) = USwapProvider.enforcePreviewZcashDestinationRules(
+            tokenOutBlockchainType = BlockchainType.Zcash,
+            hasCustomRecipient = false,
+            destination = "u1ownunifiedaddress",
+            previewRoute = initialPreview,
+            resolveOwnDestination = { "t1owntransparentaddress" },
+            repreview = { updatedDestination ->
+                repreviewedDestinations.add(updatedDestination)
+                retriedPreview
+            },
+        )
+
+        assertEquals(listOf("t1owntransparentaddress"), repreviewedDestinations)
+        assertEquals("t1owntransparentaddress", finalDestination)
+        assertEquals("tok-transparent", finalRoute.previewToken)
+    }
+
+    @Test
+    fun `u_THORCHAIN enforces transparent or TEX ZEC destination even when preview omits addressRules`() = runBlocking {
+        val routeWithoutRules = sampleRoute("THORCHAIN", "5").copy(
+            previewToken = "tok-no-rules",
+            addressRules = null,
+        )
+
+        // Custom unified recipient MUST be rejected even when preview returns no addressRules.
+        val thrown = runCatching {
+            USwapProvider.enforcePreviewZcashDestinationRules(
+                provider = UProvider.ThorChain,
+                tokenOutBlockchainType = BlockchainType.Zcash,
+                hasCustomRecipient = true,
+                destination = "u1customunifiedrecipient",
+                previewRoute = routeWithoutRules,
+                resolveOwnDestination = { "t1own" },
+                repreview = { routeWithoutRules },
+            )
+        }.exceptionOrNull()
+        assertTrue(thrown is SwapError.TransparentZcashRequired)
+
+        // Transparent (t1/t3) and TEX (tex1) custom recipients succeed cleanly.
+        for (validDest in listOf("t1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU", "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd", "tex1qexample")) {
+            val (_, resolvedDest) = USwapProvider.enforcePreviewZcashDestinationRules(
+                provider = UProvider.ThorChain,
+                tokenOutBlockchainType = BlockchainType.Zcash,
+                hasCustomRecipient = true,
+                destination = validDest,
+                previewRoute = routeWithoutRules,
+                resolveOwnDestination = { "t1own" },
+                repreview = { throw AssertionError("Should not re-preview valid transparent/TEX destination") },
+            )
+            assertEquals(validDest, resolvedDest)
+        }
+
+        // Own wallet unified destination re-previews to transparent even when addressRules is omitted.
+        val repreviewed = mutableListOf<String>()
+        val (_, ownDest) = USwapProvider.enforcePreviewZcashDestinationRules(
+            provider = UProvider.ThorChain,
+            tokenOutBlockchainType = BlockchainType.Zcash,
+            hasCustomRecipient = false,
+            destination = "u1ownunified",
+            previewRoute = routeWithoutRules,
+            resolveOwnDestination = { "t1owntransparent" },
+            repreview = { updated ->
+                repreviewed.add(updated)
+                routeWithoutRules.copy(previewToken = "tok-repreviewed")
+            },
+        )
+        assertEquals(listOf("t1owntransparent"), repreviewed)
+        assertEquals("t1owntransparent", ownDest)
+    }
+
+    @Test
+    fun `u_THORCHAIN sell-chain gate excludes Zcash, XRP, Solana, and unsupported chains while allowing buys and supported sells`() {
+        val btc = Token(Coin("bitcoin", "Bitcoin", "BTC"), Blockchain(BlockchainType.Bitcoin, "Bitcoin", null), TokenType.Native, 8)
+        val doge = Token(Coin("dogecoin", "Dogecoin", "DOGE"), Blockchain(BlockchainType.Dogecoin, "Dogecoin", null), TokenType.Native, 8)
+        val rune = Token(Coin("thorchain", "THORChain", "RUNE"), Blockchain(BlockchainType.Thorchain, "THORChain", null), TokenType.Native, 8)
+        val securedBtc = Token(Coin("btc-secured", "Bitcoin", "BTC"), Blockchain(BlockchainType.Thorchain, "THORChain", null), TokenType.ThorchainAsset("btc-btc"), 8)
+        val trx = Token(Coin("tron", "Tron", "TRX"), Blockchain(BlockchainType.Tron, "Tron", null), TokenType.Native, 6)
+        val zec = Token(Coin("zcash", "Zcash", "ZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Native, 8)
+        val xrp = Token(Coin("ripple", "XRP", "XRP"), Blockchain(BlockchainType.Xrp, "XRP", null), TokenType.Native, 6)
+        val sol = Token(Coin("solana", "Solana", "SOL"), Blockchain(BlockchainType.Solana, "Solana", null), TokenType.Native, 9)
+
+        val thorProvider = USwapProvider(
+            UProvider.ThorChain,
+            supportsSourceToken = MultiSwapProviderRegistry::supportsThorChainDepositSource,
+            api = FakeApi(),
+        ).apply {
+            seedForTesting(
+                assets = mapOf(
+                    eth to "ETH.ETH",
+                    usdc to "ETH.USDC-0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                    btc to "BTC.BTC",
+                    doge to "DOGE.DOGE",
+                    rune to "THOR.RUNE",
+                    securedBtc to "BTC-BTC",
+                    trx to "TRON.TRX",
+                    zec to "ZEC.ZEC",
+                    xrp to "XRP.XRP",
+                    sol to "SOL.SOL",
+                )
+            )
+        }
+
+        // Supported sell chains (EVM, UTXO, RUNE, Secured Asset, Tron)
+        assertTrue(thorProvider.supports(eth, btc))
+        assertTrue(thorProvider.supports(usdc, btc))
+        assertTrue(thorProvider.supports(btc, eth))
+        assertTrue(thorProvider.supports(doge, btc))
+        assertTrue(thorProvider.supports(rune, btc))
+        assertTrue(thorProvider.supports(securedBtc, eth))
+        assertTrue(thorProvider.supports(trx, btc))
+
+        // ZEC and XRP are supported as buy targets (tokenOut), NOT as sell sources (tokenIn)
+        assertTrue(thorProvider.supports(btc, zec))
+        assertTrue(thorProvider.supports(eth, xrp))
+        assertFalse(thorProvider.supports(zec, btc))
+        assertFalse(thorProvider.supports(xrp, btc))
+        assertFalse(thorProvider.supports(sol, btc))
+    }
+
+    @Test
+    fun `u_THORCHAIN builds DOGE P2PKH vault deposits and THORChain MsgDeposit for RUNE and Secured Assets`() {
+        val doge = Token(Coin("dogecoin", "Dogecoin", "DOGE"), Blockchain(BlockchainType.Dogecoin, "Dogecoin", null), TokenType.Native, 8)
+        val rune = Token(Coin("thorchain", "THORChain", "RUNE"), Blockchain(BlockchainType.Thorchain, "THORChain", null), TokenType.Native, 8)
+        val securedBtc = Token(Coin("btc-secured", "Bitcoin", "BTC"), Blockchain(BlockchainType.Thorchain, "THORChain", null), TokenType.ThorchainAsset("btc-btc"), 8)
+
+        val thorProvider = USwapProvider(UProvider.ThorChain, api = FakeApi()).apply {
+            seedForTesting(
+                assets = mapOf(
+                    doge to "DOGE.DOGE",
+                    rune to "THOR.RUNE",
+                    securedBtc to "BTC-BTC",
+                )
+            )
+        }
+
+        // DOGE UTXO vault deposit: P2PKH-only filter, changeToFirstInput = true, OP_RETURN memo
+        val dogeRoute = sampleRoute("THORCHAIN", "0.01").copy(
+            execution = UnstoppableAPI.Response.Execution(
+                method = ThorChainDepositRoute.METHOD,
+                chain = "DOGE",
+                transactions = null,
+                approval = null,
+                depositAddress = null,
+                amount = "100",
+                asset = "DOGE.DOGE",
+                attachment = null,
+                unsignedTx = null,
+                protocol = "THORCHAIN",
+                inboundAddress = "D9EGy2TqzyLmL1PJ9K8LhoM9HuZaogDkJY",
+                memo = "=:BTC.BTC:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq:0/1/0",
+                delivery = UnstoppableAPI.Response.Delivery("utxo_op_return", null, null, null, null),
+            )
+        )
+        val dogeData = thorProvider.getSendTransactionData(doge, BigDecimal("100"), dogeRoute) as SendTransactionData.Btc
+        assertEquals("D9EGy2TqzyLmL1PJ9K8LhoM9HuZaogDkJY", dogeData.address)
+        assertTrue(dogeData.changeToFirstInput)
+        assertEquals(listOf(ScriptType.P2PKH), dogeData.utxoFilters.scriptTypes)
+        assertEquals("=:BTC.BTC:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq:0/1/0", dogeData.memo)
+
+        // THORChain Secured Asset (BTC-BTC) cosmos_memo without inbound vault -> MsgDeposit
+        val securedRoute = sampleRoute("THORCHAIN", "1.5").copy(
+            execution = UnstoppableAPI.Response.Execution(
+                method = ThorChainDepositRoute.METHOD,
+                chain = "THOR",
+                transactions = null,
+                approval = null,
+                depositAddress = null,
+                amount = "0.1",
+                asset = "BTC-BTC",
+                attachment = null,
+                unsignedTx = null,
+                protocol = "THORCHAIN",
+                inboundAddress = null,
+                memo = "=:ETH.ETH:0xd8da6bf26964af9d7eed9e03e53415d37aa96045:0/1/0",
+                delivery = UnstoppableAPI.Response.Delivery("cosmos_memo", null, null, null, null),
+            )
+        )
+        val securedData = thorProvider.getSendTransactionData(securedBtc, BigDecimal("0.1"), securedRoute) as SendTransactionData.Thorchain.Deposit
+        assertEquals("BTC-BTC", securedData.asset)
+        assertEquals(BigDecimal("0.1"), securedData.amount)
+        assertEquals("=:ETH.ETH:0xd8da6bf26964af9d7eed9e03e53415d37aa96045:0/1/0", securedData.memo)
+
+        val runeData = thorProvider.getSendTransactionData(rune, BigDecimal("50"), securedRoute) as SendTransactionData.Thorchain.Deposit
+        assertEquals("THOR.RUNE", runeData.asset)
+    }
+
+    @Test
+    fun `u_THORCHAIN explorer URL and ZEC recipient transparency rules hold consistently`() {
+        assertEquals("https://thorchain.net/tx/0xabc", SwapInfoViewModel.buildProviderTxUrl("u_THORCHAIN", "0xabc", null))
+        assertEquals("https://thorchain.net/tx/0xabc", SwapInfoViewModel.buildProviderTxUrl(THORCHAIN_PROVIDER_ID, "0xabc", null))
+
+        val zec = Token(Coin("zcash", "Zcash", "ZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Native, 8)
+        val quoteWithoutRules = SwapQuote(
+            amountOut = BigDecimal("5"),
+            tokenIn = eth,
+            tokenOut = zec,
+            amountIn = BigDecimal.ONE,
+            actionRequired = null,
+            estimationTime = 60L,
+            extraData = USwapProvider.SwapQuoteExtraData(sampleRoute("THORCHAIN", "5")),
+        )
+        val executionTypes = SwapExecutionTypes(mapOf("THORCHAIN" to "thorchain_deposit", "MAYACHAIN" to "thorchain_deposit"))
+
+        assertTrue(SwapProviderInfoManager.zcashTransparentRecipientOnly("u_THORCHAIN", quoteWithoutRules, executionTypes))
+        assertTrue(SwapProviderInfoManager.zcashTransparentRecipientOnly("u_THORCHAIN", quoteWithoutRules, SwapExecutionTypes()))
+        assertTrue(SwapProviderInfoManager.zcashTransparentRecipientOnly(THORCHAIN_PROVIDER_ID, quoteWithoutRules, executionTypes))
+        assertFalse(SwapProviderInfoManager.zcashTransparentRecipientOnly("u_MAYACHAIN", quoteWithoutRules, executionTypes))
+    }
+
+    private class FakeDirectProvider(
+        override val id: String,
+        private val onFetchQuote: suspend () -> SwapQuote,
+    ) : IMultiSwapProvider {
+        override val title: String = id
+        override val type: SwapProviderType = SwapProviderType.DEX
+        override val requireTerms: Boolean = false
+        override fun isSingleTransactionSwap(tokenInBlockchainTypeUid: String, tokenOutBlockchainTypeUid: String): Boolean = true
+        override fun supports(blockchainType: BlockchainType): Boolean = true
+        override suspend fun fetchQuote(tokenIn: Token, tokenOut: Token, amountIn: BigDecimal): SwapQuote = onFetchQuote()
+        override suspend fun fetchFinalQuote(
+            tokenIn: Token,
+            tokenOut: Token,
+            amountIn: BigDecimal,
+            sendTransactionSettings: SendTransactionSettings?,
+            swapQuote: SwapQuote,
+            recipient: io.horizontalsystems.walletkit.entities.Address?,
+            slippage: BigDecimal,
+        ): SwapFinalQuote = throw UnsupportedOperationException()
+    }
+
+    @Test
+    fun `USwapApiClient builds Thwallet User-Agent`() {
+        assertEquals("Thwallet/0.53.1 (Android)", USwapApiClient.userAgent("0.53.1"))
+        assertEquals("Thwallet (Android)", USwapApiClient.userAgent(null))
+        assertNotNull(USwapApiClient.parseRetryAfterMs("5", 1_000L))
+        assertEquals(5_000L, USwapApiClient.parseRetryAfterMs("5", 1_000L))
+    }
+
+    private open class FakeApi : UnstoppableAPI {
+        override suspend fun providers(): List<UnstoppableAPI.Response.Provider> = emptyList()
+        override suspend fun tokens(provider: String): UnstoppableAPI.Response.Tokens = UnstoppableAPI.Response.Tokens(emptyList())
+        override suspend fun rate(request: UnstoppableAPI.Request.Rate, sessionId: String?): UnstoppableAPI.Response.Rate =
+            UnstoppableAPI.Response.Rate(emptyList())
+        override suspend fun preview(request: UnstoppableAPI.Request.Preview, sessionId: String?): UnstoppableAPI.Response.Route =
+            throw UnsupportedOperationException()
+        override suspend fun commit(request: UnstoppableAPI.Request.Commit, sessionId: String?): UnstoppableAPI.Response.Commit =
+            throw UnsupportedOperationException()
+        override suspend fun signed(request: UnstoppableAPI.Request.Signed, sessionId: String?): UnstoppableAPI.Response.Signed =
+            UnstoppableAPI.Response.Signed(request.uuid, "ok", request.inboundTxHash)
+        override suspend fun track(request: UnstoppableAPI.Request.Track, sessionId: String?): UnstoppableAPI.Response.Track =
+            throw UnsupportedOperationException()
+    }
+
+    private fun sampleRoute(provider: String, expectedBuyAmount: String) = UnstoppableAPI.Response.Route(
+        sellAsset = "ETH.ETH",
+        buyAsset = "ETH.USDC-0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+        expectedBuyAmount = BigDecimal(expectedBuyAmount),
+        minBuyAmount = BigDecimal(expectedBuyAmount),
+        estimatedTime = UnstoppableAPI.Response.Route.EstimatedTime(total = 60),
+        approvalSpender = null,
+        execution = null,
+        uuid = null,
+        providers = listOf(provider),
+    )
+
+    private fun sampleTrack(
+        status: String,
+        legs: List<UnstoppableAPI.Response.Track.Leg> = emptyList(),
+    ) = UnstoppableAPI.Response.Track(
+        status = status,
+        type = "swap",
+        hash = "0xin",
+        chainId = "1",
+        fromAsset = "ETH.ETH",
+        fromAmount = "1",
+        fromAddress = "0xfrom",
+        toAsset = "BTC.BTC",
+        toAmount = "0.05",
+        toAddress = "bc1qdest",
+        legs = legs,
+    )
+
+    private fun httpException(
+        code: Int,
+        body: String,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpException {
+        val rawResponse = okhttp3.Response.Builder()
+            .code(code)
+            .message("HTTP $code")
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .request(okhttp3.Request.Builder().url("https://api.thorchain.org/v3/test").build())
+            .headers(Headers.headersOf(*headers.flatMap { listOf(it.key, it.value) }.toTypedArray()))
+            .build()
+        val retrofitResponse = retrofit2.Response.error<Any>(
+            body.toResponseBody("application/json".toMediaType()),
+            rawResponse,
+        )
+        return HttpException(retrofitResponse)
+    }
+}

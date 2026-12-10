@@ -4,15 +4,20 @@
 
 | Session | Focus | Summary | Record |
 |---------|-------|---------|--------|
+| 2026-12-10 #1 | THORChain v3 aggregator & upstream mining | Migrated Android & iOS to `api.thorchain.org/v3` (incl. active THORChain swaps), imported local v3 key, and mined high-value 0.54.0 fixes across apps and 6 forked kits. | [Session 1](2026-12-10/session-1.md) |
 | 2026-11-14 #1 | November upstream synchronization | Merged 557 upstream commits on `upstream-sync`, keeping the native THORChain provider and adopting upstream XRP. | [Session 1](2026-11-14/session-1.md) |
 | 2026-08-15 #1 | Six-chain EVM expansion | Added and verified six EVM mainnets across wallet, signing, fee, and provider paths. | [Session 1](2026-08-15/session-1.md) |
 
 ## Current Work In Progress
 
-- `upstream-sync` and the three kit fork branches are pushed and JitPack has
-  built the pinned kit commits. Remaining before merging into `master`: a
-  clean build without mavenLocal, lint, a release build and a device smoke test.
-- iOS converged on upstream's `xrp` identifier on 2026-11-15 (its `upstream-sync`
-  branch passes iOS CI); `xrp-support` is superseded on both platforms. Android
-  still needs comparing against iOS's ZEC-destination guard and WalletConnect
-  EVM parsing rules.
+- Both `Wallet` and `Wallet-iOS` `upstream-sync` branches plus all 6 forked kit
+  branches carry the THORChain Swap API v3 migration and mined upstream 0.54.0
+  fixes. Remaining before bumping kit pins and merging into `master`: run iOS
+  Xcode 26.4 CI (`ci.yml`), verify JitPack builds for the updated Android kits,
+  bump `libs.versions.toml` / `Package.resolved` + deferred kit-dependent
+  follow-ups, smoke-test live `/v3` swaps, and complete clean/release/device
+  verification.
+- Pre-existing native THORChain ZEC-destination guard edits on
+  `BaseThorChainProvider.kt` / `ThorChainZcashDestinationTest.kt` remain
+  unstaged locally; Android also still needs comparing against iOS's
+  WalletConnect EVM parsing rules.

@@ -47,6 +47,7 @@ data class CrossPayPreview(
     // Seconds; null just omits the "estimated arrival" row.
     val estimatedTime: Long?,
     val previewedAt: Long,
+    val sessionId: String? = null,
 ) {
     // No cross-asset fee figure: subtracting a tokenOut quantity from a tokenIn one is meaningless.
     val refundableBuffer: BigDecimal?
@@ -94,6 +95,7 @@ sealed class CrossPayError : Exception() {
     // shown briefly by the confirmation screen, which then loads a fresh preview.
     object RateChanged : CrossPayError()
     object PreviewExpired : CrossPayError()
+    object AddressBlacklisted : CrossPayError()
     // Every internal/protocol failure: each is a "we could not set this up" from the user's
     // side, and naming the internals would not help them act.
     class CommitFailed(override val cause: Throwable? = null) : CrossPayError()

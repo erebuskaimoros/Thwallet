@@ -37,6 +37,7 @@ class TransactionsService(
     val syncingFlow get() = transactionSyncStateRepository.syncingFlow
 
     private val transactionItems = CopyOnWriteArrayList<TransactionItem>()
+    private var knownRecordUids = setOf<String>()
 
     private val coroutineScope = CoroutineScope(Dispatchers.IO)
 
@@ -81,6 +82,7 @@ class TransactionsService(
         blockchain: Blockchain?,
         contact: Contact?
     ) {
+        historyStartsOver()
         transactionRecordRepository.set(
             transactionWallets,
             transactionWallet,
@@ -176,8 +178,6 @@ class TransactionsService(
 
     @Synchronized
     private fun handleUpdatedRecords(transactionRecords: List<TransactionRecord>) {
-        val tmpList = mutableListOf<TransactionItem>()
-
         val nftUids = transactionRecords.nftUids
         val nftMetadata = nftMetadataService.assetsBriefMetadata(nftUids)
 
@@ -188,34 +188,36 @@ class TransactionsService(
             }
         }
 
-        val newRecords = mutableListOf<TransactionRecord>()
-        transactionRecords.forEach { record ->
-            var transactionItem = transactionItems.find { it.record == record }
-            if (transactionItem == null) {
-                newRecords.add(record)
-            }
+        val update = historyUpdate(
+            shownItems = transactionItems,
+            knownUids = knownRecordUids,
+            records = transactionRecords,
+            hideSpam = spamManager.hideSuspiciousTx,
+            lastBlockInfo = { transactionSyncStateRepository.getLastBlockInfo(it.source) },
+        ) { record ->
+            val lastBlockInfo = transactionSyncStateRepository.getLastBlockInfo(record.source)
+            val currencyValue = getCurrencyValue(record)
 
-            if (record.spam && spamManager.hideSuspiciousTx) return@forEach
-
-            transactionItem = if (transactionItem == null) {
-                val lastBlockInfo = transactionSyncStateRepository.getLastBlockInfo(record.source)
-                val currencyValue = getCurrencyValue(record)
-
-                TransactionItem(record, currencyValue, lastBlockInfo, nftMetadata)
-            } else {
-                transactionItem.copy(record = record)
-            }
-
-            tmpList.add(transactionItem)
+            TransactionItem(record, currencyValue, lastBlockInfo, nftMetadata)
         }
+        knownRecordUids = update.recordUids
 
-        if (newRecords.isNotEmpty() && newRecords.all { it.spam }) {
+        if (update.loadNext) {
             loadNext()
         }
 
-        transactionItems.clear()
-        transactionItems.addAll(tmpList)
-        emitItems()
+        if (!update.nothingToShowYet) {
+            transactionItems.clear()
+            transactionItems.addAll(update.items)
+            emitItems()
+        }
+    }
+
+    // The history is loaded from its first page again. Records that were known count as new
+    // there: a first page of hidden suspicious transfers must ask for the next one again
+    @Synchronized
+    private fun historyStartsOver() {
+        knownRecordUids = setOf()
     }
 
     private fun emitItems() {
@@ -240,6 +242,7 @@ class TransactionsService(
     private val executorService = Executors.newCachedThreadPool()
 
     fun reload() {
+        historyStartsOver()
         executorService.submit {
             transactionRecordRepository.reload()
         }

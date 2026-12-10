@@ -70,7 +70,6 @@ class SwapViewModel(
     private val autoResolveTokenOut: Boolean = true,
 ) : ViewModelUiState<SwapUiState>() {
 
-    private val quoteLifetime = 20
     private val hasExplicitTokens = tokenIn != null || tokenOut != null
     private var tokensManuallySet = false
 
@@ -78,13 +77,11 @@ class SwapViewModel(
     private var quoteState = quoteService.stateFlow.value
     private var balanceState = balanceService.stateFlow.value
     private var priceImpactState = priceImpactService.stateFlow.value
-    private var timerState = timerService.stateFlow.value
     private var fiatAmountIn: BigDecimal? = null
     private var fiatAmountOut: BigDecimal? = null
     private var fiatAmountInputEnabled = false
     private var hasRateOut = false
     private var currency = currencyManager.baseCurrency
-    private var requoteOnTimeout = true
     private var swapTermsAccepted = swapTermsManager.swapTermsAcceptedStateFlow.value
     private var amlChecking = false
     private var initialShowRegularPrice = true
@@ -149,13 +146,9 @@ class SwapViewModel(
                 emitState()
             }
         }
-        viewModelScope.launch {
-            timerService.stateFlow.collect {
-                timerState = it
-
-                requoteIfTimeout()
-            }
-        }
+        // Do not auto-poll POST /v3/rate on a timer (60 req/min IP limit on api.thorchain.org/v3).
+        // Quotes refresh on user edits, pair switches, network recovery, or approval completion;
+        // confirmation-screen refreshes go through POST /v3/preview which has no fixed rate limit.
         if (autoResolveTokenOut) {
             viewModelScope.launch {
                 defaultTokenService.stateFlow.collect {
@@ -279,15 +272,10 @@ class SwapViewModel(
     override fun onCleared() {
         // The quote service keeps a standing subscription to provider suspensions, so it stays
         // referenced until its own scope is cancelled.
+        timerService.stop()
         quoteService.clear()
         fiatServiceIn.clear()
         fiatServiceOut.clear()
-    }
-
-    private fun requoteIfTimeout() {
-        if (requoteOnTimeout && timerState.timeout) {
-            reQuote()
-        }
     }
 
     override fun createState(): SwapUiState {
@@ -431,14 +419,7 @@ class SwapViewModel(
         }
 
         emitState()
-
-        if (quoteState.quote != null) {
-            val elapsedMillis = System.currentTimeMillis() - quoteState.quote.createdAt
-            val remainingSeconds = (quoteLifetime - elapsedMillis / 1000).coerceAtLeast(0)
-            timerService.start(remainingSeconds)
-        } else {
-            timerService.reset()
-        }
+        timerService.reset()
     }
 
     private fun handleUpdatedPriceImpactState(priceImpactState: PriceImpactService.State) {
@@ -576,14 +557,15 @@ class SwapViewModel(
     }
 
     fun getCurrentQuote() = quoteState.quote
+
+    /** A swap was sent from this screen: the next one is a new session for the backend. */
+    fun onSwapCompleted() = quoteService.startNewSession()
+
     fun onResume() {
-        requoteOnTimeout = true
-        quoteService.restart(::requoteIfTimeout)
+        quoteService.restart {}
     }
 
-    fun onPause() {
-        requoteOnTimeout = false
-    }
+    fun onPause() = Unit
 
     class Factory(
         private val tokenIn: Token?,

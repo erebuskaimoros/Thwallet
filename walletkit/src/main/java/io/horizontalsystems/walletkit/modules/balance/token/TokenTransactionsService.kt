@@ -20,6 +20,7 @@ import io.horizontalsystems.walletkit.modules.transactions.TransactionSource
 import io.horizontalsystems.walletkit.modules.transactions.TransactionSyncStateRepository
 import io.horizontalsystems.walletkit.modules.transactions.TransactionWallet
 import io.horizontalsystems.walletkit.modules.transactions.TransactionsRateRepository
+import io.horizontalsystems.walletkit.modules.transactions.historyUpdate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -42,6 +43,7 @@ class TokenTransactionsService(
     private val transactionAdapterManager: TransactionAdapterManager,
 ) : Clearable {
     private val transactionItems = CopyOnWriteArrayList<TransactionItem>()
+    private var knownRecordUids = setOf<String>()
     private val coroutineScope = CoroutineScope(Dispatchers.IO)
 
     private val _itemsFlow = MutableSharedFlow<List<TransactionItem>>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -96,6 +98,7 @@ class TokenTransactionsService(
                 if (!adaptersMap.containsKey(wallet.transactionSource)) return@collect
 
                 transactionRecordRepository.invalidateAdapters()
+                historyStartsOver()
                 transactionRecordRepository.set(
                     listOf(transactionWallet),
                     transactionWallet,
@@ -105,6 +108,13 @@ class TokenTransactionsService(
                 )
             }
         }
+    }
+
+    // The history is loaded from its first page again. Records that were known count as new
+    // there: a first page of hidden suspicious transfers must ask for the next one again
+    @Synchronized
+    private fun historyStartsOver() {
+        knownRecordUids = setOf()
     }
 
     @Synchronized
@@ -191,8 +201,6 @@ class TokenTransactionsService(
 
     @Synchronized
     private fun handleUpdatedRecords(transactionRecords: List<TransactionRecord>) {
-        val tmpList = mutableListOf<TransactionItem>()
-
         val nftUids = transactionRecords.nftUids
         val nftMetadata = nftMetadataService.assetsBriefMetadata(nftUids)
 
@@ -203,32 +211,27 @@ class TokenTransactionsService(
             }
         }
 
-        val newRecords = mutableListOf<TransactionRecord>()
-        transactionRecords.forEach { record ->
-            var transactionItem = transactionItems.find { it.record == record }
-            if (transactionItem == null) {
-                newRecords.add(record)
-            }
+        val update = historyUpdate(
+            shownItems = transactionItems,
+            knownUids = knownRecordUids,
+            records = transactionRecords,
+            hideSpam = spamManager.hideSuspiciousTx,
+            lastBlockInfo = { transactionSyncStateRepository.getLastBlockInfo(it.source) },
+        ) { record ->
+            val lastBlockInfo = transactionSyncStateRepository.getLastBlockInfo(record.source)
+            val currencyValue = getCurrencyValue(record)
 
-            if (record.spam && spamManager.hideSuspiciousTx) return@forEach
+            TransactionItem(record, currencyValue, lastBlockInfo, nftMetadata)
+        }
+        knownRecordUids = update.recordUids
 
-            transactionItem = if (transactionItem == null) {
-                val lastBlockInfo = transactionSyncStateRepository.getLastBlockInfo(record.source)
-                val currencyValue = getCurrencyValue(record)
-
-                TransactionItem(record, currencyValue, lastBlockInfo, nftMetadata)
-            } else {
-                transactionItem.copy(record = record)
-            }
-
-            tmpList.add(transactionItem)
+        if (update.loadNext) {
+            loadNext()
         }
 
-        if (newRecords.isNotEmpty() && newRecords.all { it.spam }) {
-            loadNext()
-        } else {
+        if (!update.nothingToShowYet) {
             transactionItems.clear()
-            transactionItems.addAll(tmpList)
+            transactionItems.addAll(update.items)
             _itemsFlow.tryEmit(transactionItems)
         }
     }

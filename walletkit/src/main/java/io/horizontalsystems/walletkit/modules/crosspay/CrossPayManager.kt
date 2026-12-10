@@ -11,6 +11,7 @@ import io.horizontalsystems.marketkit.models.Token
 import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
 import java.math.BigDecimal
+import java.util.UUID
 
 /**
  * A CrossPay payment in cross-asset exact-output mode against the one exact-output-capable
@@ -53,6 +54,8 @@ class CrossPayManager {
             throw CrossPayError.CommitFailed(e)
         }
 
+        val sessionId = UUID.randomUUID().toString()
+
         val route = try {
             provider.exactOutputPreview(
                 tokenIn = request.tokenIn,
@@ -65,6 +68,7 @@ class CrossPayManager {
                 // build-signal contract applies, so the server prices the inbound fee line for
                 // tx-consuming chains (EVM & co). The deposit itself is built locally either way.
                 includeSourceAddress = true,
+                sessionId = sessionId,
             )
         } catch (e: CancellationException) {
             throw e
@@ -116,6 +120,7 @@ class CrossPayManager {
             refundAddress = refundAddress,
             estimatedTime = route.estimatedTime?.total,
             previewedAt = System.currentTimeMillis(),
+            sessionId = sessionId,
         )
     }
 
@@ -128,7 +133,7 @@ class CrossPayManager {
         val request = preview.request
 
         val commit = try {
-            preview.provider.commitPreview(preview.previewToken)
+            preview.provider.commitPreview(preview.previewToken, sessionId = preview.sessionId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -143,10 +148,9 @@ class CrossPayManager {
             throw CrossPayError.CommitFailed()
         }
 
-        // `execution.chain` is sometimes a chain id ("56") and sometimes a name ("bsc"), so
-        // only a recognised chain that resolves to a *different* blockchain is treated as a
-        // mismatch. An unrecognised string is not evidence of disagreement.
-        val executionBlockchainType = execution.chain?.let { USwapProvider.chainIdBlockchainTypes[it] }
+        // `execution.chain` is a chain CODE ("ETH", "BSC", "BTC") on THORChain Aggregator v3
+        // (and may be a chain id on legacy fixtures), so resolve both forms.
+        val executionBlockchainType = execution.chain?.let { USwapProvider.executionChainBlockchainType(it) }
         if (executionBlockchainType != null && executionBlockchainType != request.tokenIn.blockchainType) {
             throw CrossPayError.CommitFailed()
         }
@@ -208,6 +212,8 @@ class CrossPayManager {
         // stale), then the provider refusal it may carry (same fields as a /v3/rate
         // providerError), then the HTTP status.
         if (error is UnstoppableAPI.CommitException) {
+            if (error.isAddressBlacklisted) return CrossPayError.AddressBlacklisted
+
             when (error.status) {
                 "rate_changed" -> return CrossPayError.RateChanged
                 "refresh_required" -> return CrossPayError.PreviewExpired
@@ -221,13 +227,18 @@ class CrossPayManager {
         }
 
         if (error is HttpException) {
+            val parsedError = parseProviderError(error)
+            if (parsedError?.errorCode == "addressBlacklisted") {
+                return CrossPayError.AddressBlacklisted
+            }
+
             if (error.code() == 503) return CrossPayError.ProviderSuspended
 
             // A failed /v3/preview answers with the provider error as its body, carrying the same
             // minimumAmount / maximumAmount / errorCode fields /v3/rate reports in
             // `providerErrors`. Only the parsed fields are read — the body itself is never
             // rendered, because it is raw server text.
-            parseProviderError(error)?.let { providerError ->
+            parsedError?.let { providerError ->
                 reason(listOf(providerError))?.let { return it }
             }
 
@@ -265,7 +276,16 @@ class CrossPayManager {
     }
 
     private fun reason(providerErrors: List<UnstoppableAPI.Response.ProviderError>): CrossPayError? {
-        val outOfRange = providerErrors.filter { it.errorCode == "amountOutOfRange" }
+        if (providerErrors.any { it.errorCode == "addressBlacklisted" }) {
+            return CrossPayError.AddressBlacklisted
+        }
+
+        if (providerErrors.any { it.errorCode == "providerSuspended" || it.errorCode == "assetSuspended" }) {
+            return CrossPayError.ProviderSuspended
+        }
+
+        val amountRangeCodes = setOf("amountOutOfRange", "amountTooSmall", "amountTooBig")
+        val outOfRange = providerErrors.filter { it.errorCode in amountRangeCodes }
 
         outOfRange.mapNotNull { it.minimumAmount }.minOrNull()?.let {
             return CrossPayError.BelowMinimum(it)
@@ -275,7 +295,7 @@ class CrossPayManager {
             return CrossPayError.AboveMaximum(it)
         }
 
-        val routeLevelCodes = setOf("amountOutOfRange", "routeNotFound")
+        val routeLevelCodes = setOf("amountOutOfRange", "amountTooSmall", "amountTooBig", "routeNotFound", "fixedRateUnavailable")
         val recognised = providerErrors.any { it.errorCode in routeLevelCodes }
 
         return if (recognised) CrossPayError.NoRoute else null
@@ -300,5 +320,30 @@ class CrossPayManager {
 
         fun supportsPair(provider: USwapProvider, tokenIn: Token, tokenOut: Token): Boolean =
             supportsDestination(tokenOut) && provider.supports(tokenIn, tokenOut)
+
+        /**
+         * The route expected to take the least for the requested output. A route without a deposit
+         * amount cannot be shown or funded, so it never competes.
+         */
+        fun bestRoute(routes: List<UnstoppableAPI.Response.Route>): UnstoppableAPI.Response.Route? =
+            routes
+                .filter { it.sellAmount != null }
+                .minByOrNull { it.exactOutputCost!! }
+
+        /**
+         * The route to pay with: among the venues that settle as a plain transfer (anything else,
+         * signed_transaction or thorchain_deposit, needs real transaction building and must not
+         * silently join), the one expected to take the least for the requested output. A route
+         * without a deposit amount cannot be shown or funded, so it never competes.
+         */
+        fun bestTransferRoute(
+            routes: List<UnstoppableAPI.Response.Route>,
+            executionType: (String) -> String?,
+        ): UnstoppableAPI.Response.Route? = routes
+            .filter { route ->
+                val providerId = route.providerId ?: return@filter false
+                route.sellAmount != null && executionType(providerId) == "transfer"
+            }
+            .minByOrNull { it.exactOutputCost!! }
     }
 }

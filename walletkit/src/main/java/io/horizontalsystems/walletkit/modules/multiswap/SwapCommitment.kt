@@ -8,6 +8,7 @@ package io.horizontalsystems.walletkit.modules.multiswap
 data class SwapCommitment(
     val quote: SwapFinalQuote,
     val providerSwapId: String?,
+    val sessionId: String? = null,
 )
 
 /** Why an order could not be created from a previewed quote. Each case has its own message. */
@@ -18,6 +19,9 @@ enum class SwapCommitFailure {
     /** The preview expired or was already consumed, or the provider was suspended meanwhile. */
     RefreshRequired,
 
+    /** The server refused a source, destination, or refund address with `403 addressBlacklisted`. */
+    AddressBlacklisted,
+
     /** Anything else: a provider refusal, a malformed answer, a transport failure. */
     Failed,
 }
@@ -27,6 +31,13 @@ enum class SwapCommitFailure {
  * own caution, written for the user, so the screen can show it instead of a generic line.
  */
 class DepositNotSendableException(message: String) : Exception(message)
+
+/**
+ * The deposit's send failed after the node may have taken the transaction. [message] is written
+ * for the user. Unlike a [SwapCommitFailedException] it is no passing notice: the screen must not
+ * offer the swap again.
+ */
+class DepositMaybeSentException(message: String) : Exception(message)
 
 /**
  * The order could not be created, or the committed deposit could not be built. The screen shows

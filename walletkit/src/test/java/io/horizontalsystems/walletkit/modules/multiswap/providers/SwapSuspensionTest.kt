@@ -41,6 +41,8 @@ class SwapSuspensionTest {
         assertEquals("BSC.BNB", CanonicalAssetId.of(token(BlockchainType.BinanceSmartChain, TokenType.Native)))
         assertEquals("GNO.XDAI", CanonicalAssetId.of(token(BlockchainType.Gnosis, TokenType.Native)))
         assertEquals("DOGE.DOGE", CanonicalAssetId.of(token(BlockchainType.Dogecoin, TokenType.Native)))
+        assertEquals("MAYA.CACAO", CanonicalAssetId.of(token(BlockchainType.Mayachain, TokenType.Native)))
+        assertEquals("ARC.USDC", CanonicalAssetId.of(token(BlockchainType.Arc, TokenType.Native)))
     }
 
     @Test
@@ -199,10 +201,8 @@ class SwapSuspensionTest {
 
     @Test
     fun `provider ids the server spells differently still resolve`() {
-        // PancakeSwap is quoted by the app itself, so an unmatched id would mean no suspension
-        // for it could be enforced at all.
-        assertEquals("PANCAKESWAP", SwapSuspensionIndex.serverId("pancake_v3"))
-        assertEquals("UNISWAP_V3", SwapSuspensionIndex.serverId("uniswap_v3"))
+        assertEquals("PANCAKESWAP_API", SwapSuspensionIndex.serverId("pancake_v3"))
+        assertEquals("UNISWAP", SwapSuspensionIndex.serverId("uniswap_v3"))
         assertEquals("NEAR", SwapSuspensionIndex.serverId("u_NEAR"))
     }
 

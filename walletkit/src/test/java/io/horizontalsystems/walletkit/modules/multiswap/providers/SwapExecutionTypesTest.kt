@@ -8,30 +8,38 @@ import org.junit.Test
 
 class SwapExecutionTypesTest {
 
-    private fun provider(id: String, executionType: String?) =
-        UnstoppableAPI.Response.Provider(provider = id, executionType = executionType)
+    private fun provider(id: String, executionType: String?, quotes: Boolean = true) =
+        UnstoppableAPI.Response.Provider(provider = id, executionType = executionType, quotes = quotes)
 
     private val types = SwapExecutionTypes.from(
         listOf(
             provider("MAYACHAIN", "thorchain_deposit"),
             provider("THORCHAIN", "thorchain_deposit"),
             provider("NEAR", "transfer"),
-            provider("SOROSWAP", "signed_transaction"),
-            provider("PANCAKESWAP", null),
+            provider("STELLAR_DEX", "signed_transaction"),
+            provider("PANCAKESWAP_API", null),
+            provider("SPLIT_ONLY", "thorchain_deposit", quotes = false),
         )
     )
 
     @Test
-    fun `vault-settled providers deliver shielded zcash under either id form`() {
+    fun `maya delivers shielded zcash under either id form`() {
         assertTrue(types.deliversShieldedZcash("u_MAYACHAIN"))
         assertTrue(types.deliversShieldedZcash(MAYA_PROVIDER_ID))
     }
 
     @Test
-    fun `other providers and unknown ids do not`() {
+    fun `thorchain never delivers shielded zcash despite thorchain_deposit executionType`() {
+        assertFalse(types.deliversShieldedZcash("u_THORCHAIN"))
+        assertFalse(types.deliversShieldedZcash(THORCHAIN_PROVIDER_ID))
+    }
+
+    @Test
+    fun `other providers, non-quoting providers, and unknown ids do not deliver shielded zcash`() {
         assertFalse(types.deliversShieldedZcash("u_NEAR"))
-        assertFalse(types.deliversShieldedZcash("u_SOROSWAP"))
+        assertFalse(types.deliversShieldedZcash("u_STELLAR_DEX"))
         assertFalse(types.deliversShieldedZcash(PANCAKE_V3_PROVIDER_ID))
+        assertFalse(types.deliversShieldedZcash("u_SPLIT_ONLY"))
         assertFalse(types.deliversShieldedZcash("u_UNLISTED"))
         assertFalse(SwapExecutionTypes().deliversShieldedZcash("u_MAYACHAIN"))
     }
@@ -43,5 +51,6 @@ class SwapExecutionTypesTest {
 
         assertEquals(types, restored)
         assertTrue(restored.deliversShieldedZcash("u_MAYACHAIN"))
+        assertFalse(restored.deliversShieldedZcash("u_THORCHAIN"))
     }
 }

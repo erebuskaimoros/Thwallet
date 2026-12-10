@@ -325,6 +325,7 @@ private fun errorText(context: android.content.Context, error: Throwable): Strin
     is PrivateSendError.NetworkError -> context.getString(R.string.PrivateSend_Caution_NetworkError)
     is PrivateSendError.TokenUnsupported -> context.getString(R.string.PrivateSend_Caution_TokenUnsupported)
     is PrivateSendError.AttachmentUnsupported -> context.getString(R.string.PrivateSend_Caution_AttachmentUnsupported)
+    is PrivateSendError.AddressBlacklisted -> context.getString(R.string.Send_Address_ErrorMessage_BlacklistDetected_Description)
     is WatchAccountException -> context.getString(R.string.Hud_Text_ChangeWallet)
     else -> context.getString(R.string.PrivateSend_CommitFailed)
 }

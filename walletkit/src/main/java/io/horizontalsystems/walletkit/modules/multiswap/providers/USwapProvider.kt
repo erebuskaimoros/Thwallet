@@ -1,50 +1,55 @@
 package io.horizontalsystems.walletkit.modules.multiswap.providers
 
 import android.util.Base64
+import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import io.horizontalsystems.bitcoincore.storage.UtxoFilters
 import io.horizontalsystems.bitcoincore.transactions.scripts.ScriptType
+import io.horizontalsystems.marketkit.models.BlockchainType
+import io.horizontalsystems.marketkit.models.Token
+import io.horizontalsystems.marketkit.models.TokenQuery
+import io.horizontalsystems.marketkit.models.TokenType
 import io.horizontalsystems.walletkit.core.App
+import io.horizontalsystems.walletkit.core.chain.ChainRegistry
 import io.horizontalsystems.walletkit.core.derivation
 import io.horizontalsystems.walletkit.core.ethereum.EvmNetworkCatalog
+import io.horizontalsystems.walletkit.core.hexStringToByteArray
 import io.horizontalsystems.walletkit.core.isEvm
-import io.horizontalsystems.walletkit.core.managers.APIClient
 import io.horizontalsystems.walletkit.core.nativeTokenQueries
-import io.horizontalsystems.walletkit.modules.multiswap.SwapMevProtection
+import io.horizontalsystems.walletkit.core.stripHexPrefix
 import io.horizontalsystems.walletkit.modules.multiswap.SwapCommitFailedException
 import io.horizontalsystems.walletkit.modules.multiswap.SwapCommitFailure
 import io.horizontalsystems.walletkit.modules.multiswap.SwapCommitment
 import io.horizontalsystems.walletkit.modules.multiswap.SwapFinalQuote
+import io.horizontalsystems.walletkit.modules.multiswap.SwapMevProtection
+import io.horizontalsystems.walletkit.modules.multiswap.SwapProviderQuote
 import io.horizontalsystems.walletkit.modules.multiswap.SwapQuote
-import io.horizontalsystems.walletkit.modules.multiswap.ThorChainSwapMemo
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.EvmTransactionData
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionSettings
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SwapNetworkFee
 import io.horizontalsystems.walletkit.modules.multiswap.ui.DataFieldRecipient
 import io.horizontalsystems.walletkit.modules.multiswap.ui.DataFieldSlippage
-import io.horizontalsystems.walletkit.core.stripHexPrefix
-import io.horizontalsystems.walletkit.core.chain.ChainRegistry
-import io.horizontalsystems.marketkit.models.BlockchainType
-import io.horizontalsystems.marketkit.models.Token
-import io.horizontalsystems.marketkit.models.TokenQuery
-import io.horizontalsystems.marketkit.models.TokenType
-import io.horizontalsystems.walletkit.core.hexStringToByteArray
-import io.horizontalsystems.walletkit.modules.multiswap.action.ISwapProviderAction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import retrofit2.HttpException
 import retrofit2.http.Body
 import retrofit2.http.GET
+import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.Query
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.util.Collections
+import java.util.UUID
 
 internal fun uSwapBlockchainType(chainId: String): BlockchainType? =
     USwapProvider.chainIdBlockchainTypes[chainId]
@@ -81,20 +86,34 @@ internal fun buildUSwapSimpleUtxoSendData(
     )
 }
 
+internal fun vaultDepositUtxoFilters(blockchainType: BlockchainType): UtxoFilters =
+    if (blockchainType == BlockchainType.Dogecoin) {
+        UtxoFilters(
+            scriptTypes = listOf(ScriptType.P2PKH),
+            maxOutputsCountForInputs = 10,
+        )
+    } else {
+        UtxoFilters(
+            scriptTypes = listOf(ScriptType.P2PKH, ScriptType.P2WPKHSH, ScriptType.P2WPKH),
+            maxOutputsCountForInputs = 10,
+        )
+    }
+
 class USwapProvider(
     private val provider: UProvider,
     // Narrows the sell side to sources the host app can actually execute (e.g. a
     // route-calldata provider offered only where contract calls are possible).
     private val supportsSourceToken: (Token) -> Boolean = { true },
-    // Whether /swap gets `sourceAddress` for this sell token — the server-built-tx
-    // signal. An app that builds the source leg itself (e.g. a deposit transfer
-    // batched into its own signer flow) turns it off so the server returns the
-    // plain deposit route instead of building and gas-estimating a transaction.
+    // Whether /preview gets `sourceAddress` for this sell token — the server-built-tx
+    // signal. An app that builds the source leg itself turns it off so the server returns
+    // the plain deposit route instead of building and gas-estimating a transaction.
     private val shouldIncludeSourceAddress: (Token) -> Boolean = { provider.consumesServerBuiltTx(it) },
     // Builds the EVM source leg of a transfer route: the deposit calldata the app's own
     // signer executes. Defaults to the EVM chain plugin's plain transfer; an app whose
     // signer flow needs another shape supplies its own.
     private val buildEvmDepositTransfer: ((tokenIn: Token, amountIn: BigDecimal, depositAddress: String) -> SendTransactionData.Evm)? = null,
+    // Optional API override for offline unit testing; defaults to the shared USwapApiClient.
+    private val api: UnstoppableAPI? = null,
 ) : IMultiSwapProvider {
     override val id = "u_${provider.id}"
     override val title = provider.title
@@ -110,10 +129,11 @@ class USwapProvider(
         else -> provider.isSingleTransactionSwap
     }
 
-    private val unstoppableAPI = APIClient.build(
-        App.appConfigProvider.uswapApiBaseUrl,
-        mapOf("x-api-key" to App.appConfigProvider.uswapApiKey)
-    ).create(UnstoppableAPI::class.java)
+    private val unstoppableAPI: UnstoppableAPI by lazy {
+        api ?: USwapApiClient.get(App.appConfigProvider)
+    }
+
+    private val cacheKey = "$CACHE_VERSION_PREFIX$id"
 
     private val blockchainTypes = chainIdBlockchainTypes
 
@@ -127,21 +147,28 @@ class USwapProvider(
         data class ChainIds(val ids: List<String>) : ProviderData()
     }
 
+    internal fun seedForTesting(
+        assets: Map<Token, String> = emptyMap(),
+        chains: Set<BlockchainType> = emptySet(),
+    ) {
+        assetsMap = assets
+        supportedBlockchainTypes = chains
+    }
+
     override suspend fun start() {
-        // The Stellar DEX routes publish no token list and serve one chain, so the card never
-        // waits on /v3/tokens: it is offered as soon as the swap screen opens, as the native
-        // Stellar client was.
-        if (provider == UProvider.Stellar) {
+        // STELLAR_DEX publishes no token list and serves Stellar only, so offer it immediately
+        // without blocking on /v3/tokens.
+        if (provider == UProvider.StellarDex) {
             supportedBlockchainTypes = setOf(BlockchainType.Stellar)
             return
         }
 
-        SwapProviderCacheHelper.getCachedChainIds(id)?.let { chainIds ->
+        SwapProviderCacheHelper.getCachedChainIds(cacheKey)?.let { chainIds ->
             supportedBlockchainTypes = chainIds.mapNotNull { blockchainTypes[it] }.toSet()
             return
         }
 
-        SwapProviderCacheHelper.getCachedTokenMap(id) { it }?.let { map ->
+        SwapProviderCacheHelper.getCachedTokenMap(cacheKey) { it }?.let { map ->
             assetsMap = map
             return
         }
@@ -149,17 +176,22 @@ class USwapProvider(
         when (val data = fetchProviderData()) {
             is ProviderData.TokenMap -> {
                 assetsMap = data.map
-                SwapProviderCacheHelper.saveTokenMap(id, data.map) { it }
+                SwapProviderCacheHelper.saveTokenMap(cacheKey, data.map) { it }
             }
             is ProviderData.ChainIds -> {
                 supportedBlockchainTypes = data.ids.mapNotNull { blockchainTypes[it] }.toSet()
-                SwapProviderCacheHelper.saveChainIds(id, data.ids)
+                SwapProviderCacheHelper.saveChainIds(cacheKey, data.ids)
             }
         }
     }
 
     private suspend fun fetchProviderData(): ProviderData {
-        val response = unstoppableAPI.tokens(provider.id)
+        val response = USwapApiClient.executeWithRetry(
+            operation = "tokens:${provider.id}",
+            maxAttempts = 3,
+        ) {
+            unstoppableAPI.tokens(provider.id)
+        }
         val tokens = response.tokens
 
         if (tokens.isEmpty()) {
@@ -168,19 +200,15 @@ class USwapProvider(
 
         val assetsMap = mutableMapOf<Token, String>()
         for (token in tokens) {
-            // ZEC.ZECSHIELDED is an internal Exolix routing variant. The app always quotes
-            // ZEC.ZEC and lets the server expand it into the shielded route, so skip it here
-            // to keep the Zcash native token mapping deterministic.
-            if (token.identifier == ZCASH_SHIELDED_ASSET) continue
-
             val blockchainType = blockchainTypes[token.chainId] ?: continue
 
             // Catalog EVM chains are BlockchainType.Unsupported values, so handle the whole
             // EVM family before the exhaustive when instead of silently discarding them in its
-            // Unsupported branch.
+            // Unsupported branch. Contract addresses are normalized to lowercase so checksummed
+            // server responses always match the lowercase coin database.
             if (blockchainType.isEvm) {
                 val tokenType = if (!token.address.isNullOrBlank()) {
-                    TokenType.Eip20(token.address)
+                    TokenType.Eip20(token.address.lowercase())
                 } else {
                     TokenType.Native
                 }
@@ -356,23 +384,23 @@ class USwapProvider(
             // A raw-address identifier names no chain: the request carries the sell token's
             // chainId for both sides, so such a pair is only expressible on one chain.
             (!usesRawAddressIdentifiers || tokenFrom.blockchainType == tokenTo.blockchainType) &&
-                    tokenFrom.blockchainType in supportedBlockchainTypes &&
-                    tokenTo.blockchainType in supportedBlockchainTypes &&
-                    deriveIdentifier(tokenFrom) != null &&
-                    deriveIdentifier(tokenTo) != null
+                tokenFrom.blockchainType in supportedBlockchainTypes &&
+                tokenTo.blockchainType in supportedBlockchainTypes &&
+                deriveIdentifier(tokenFrom) != null &&
+                deriveIdentifier(tokenTo) != null
         }
     }
 
     private val usesRawAddressIdentifiers: Boolean
         get() = when (provider) {
-            UProvider.Jupiter, UProvider.Lifi, UProvider.Stellar -> false
+            UProvider.Jupiter, UProvider.Lifi, UProvider.StellarDex -> false
             else -> true
         }
 
     // Raw asset encoding for providers that sync no token list from the server (the
     // /tokens response carries only supportedChainIds), so assets are encoded as raw
     // chain addresses instead of resolved through the asset map.
-    private fun deriveIdentifier(token: Token): String? = when (provider) {
+    internal fun deriveIdentifier(token: Token): String? = when (provider) {
         // Solana-only: raw SPL mint encoding, case-sensitive base58 — pass verbatim, never
         // re-cased. The wSOL mint means native SOL server-side. The Solana check also makes
         // `supports()` reject non-Solana pairs (`Native` alone would match any chain).
@@ -386,21 +414,16 @@ class USwapProvider(
             is TokenType.Spl -> type.address.takeIf { it != WSOL_MINT }
             else -> null
         }
-        // No token list (BARTER-style), but LI.FI is CROSS-CHAIN, so each side must be
-        // self-describing — the chain travels with the asset so the server resolves a
-        // cross-chain pair without a shared `chainId` hint. EVM token → `<CHAIN>.<contract>`,
-        // EVM native → `<CHAIN>.<0xeee…>` sentinel, Solana → `SOL.<mint>` (wSOL = native SOL),
-        // Tron → `TRON.TRX` (native) / `TRON.<contract>` (TRC20).
+        // No token list, cross-chain: each side must be self-describing so the server resolves
+        // a cross-chain pair without a shared `chainId` hint. EVM token → `<CHAIN>.<contract>`,
+        // EVM native → `<CHAIN>.<0xeee…>`, Solana → `SOL.<mint>`, Tron → `TRON.TRX` / `TRON.<addr>`.
         UProvider.Lifi -> when (token.blockchainType) {
             BlockchainType.Solana -> when (val type = token.type) {
                 TokenType.Native -> "SOL.$WSOL_MINT"
-                // The wSOL TOKEN is excluded for the same reason as on the JUPITER path above.
                 is TokenType.Spl -> type.address.takeIf { it != WSOL_MINT }?.let { "SOL.$it" }
                 else -> null
             }
-            // Tron is TVM (base58 addresses, not `0x`): the server resolves `TRON.TRX` as native
-            // and `TRON.<contract>` as a TRC20 — the EVM `0xeee…` native sentinel does not apply.
-            // TRC20 contracts ride the `Eip20` type with a base58 address.
+            // Tron is TVM (base58 addresses, not `0x`): pass verbatim (case-sensitive).
             BlockchainType.Tron -> when (val type = token.type) {
                 TokenType.Native -> "TRON.TRX"
                 is TokenType.Eip20 -> "TRON.${type.address}"
@@ -414,17 +437,17 @@ class USwapProvider(
                 }
             }
         }
-        // The server's self-describing Stellar identifiers: native → `XLM.XLM`, classic asset →
+        // Self-describing Stellar identifiers: native → `XLM.XLM`, classic asset →
         // `XLM.<CODE>-<ISSUER>` with the code verbatim (case-sensitive). The issuer is a `G…`
         // account; a Soroban contract token (`C…`) is not a classic asset and is not served.
-        UProvider.Stellar -> if (token.blockchainType != BlockchainType.Stellar) {
+        UProvider.StellarDex -> if (token.blockchainType != BlockchainType.Stellar) {
             null
         } else when (val type = token.type) {
             TokenType.Native -> "XLM.XLM"
             is TokenType.Asset -> type.issuer.takeIf { it.startsWith("G") }?.let { "XLM.${type.code}-$it" }
             else -> null
         }
-        // Raw EVM address encoding (BARTER's server adapter expects addresses, not identifiers).
+        // Raw EVM address encoding (BARTER / ONEINCH / UNISWAP / PANCAKESWAP_API).
         else -> when (val type = token.type) {
             is TokenType.Eip20 -> type.address
             TokenType.Native if token.blockchainType.isEvm -> "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
@@ -432,18 +455,40 @@ class USwapProvider(
         }
     }
 
+    internal fun rateBatchKey(tokenIn: Token, tokenOut: Token): RateBatchKey? {
+        val usingDerivedIdentifiers = assetsMap.isEmpty()
+        val assetIn = assetsMap[tokenIn] ?: deriveIdentifier(tokenIn) ?: return null
+        val assetOut = assetsMap[tokenOut] ?: deriveIdentifier(tokenOut) ?: return null
+        val chainId = if (usingDerivedIdentifiers && provider != UProvider.Lifi && provider != UProvider.StellarDex) {
+            chainIdByBlockchainType[tokenIn.blockchainType]
+        } else {
+            null
+        }
+        return RateBatchKey(sellAsset = assetIn, buyAsset = assetOut, chainId = chainId)
+    }
+
     override suspend fun fetchQuote(
         tokenIn: Token,
         tokenOut: Token,
         amountIn: BigDecimal,
     ): SwapQuote {
-        val bestRoute = rateBestRoute(tokenIn, tokenOut, amountIn, BigDecimal("1"))
+        val sessionId = UUID.randomUUID().toString()
+        val bestRoute = rateBestRoute(tokenIn, tokenOut, amountIn, BigDecimal("1"), sessionId)
+        return buildSwapQuote(tokenIn, tokenOut, amountIn, bestRoute, sessionId)
+    }
 
+    internal suspend fun buildSwapQuote(
+        tokenIn: Token,
+        tokenOut: Token,
+        amountIn: BigDecimal,
+        bestRoute: UnstoppableAPI.Response.Route,
+        sessionId: String?,
+    ): SwapQuote {
         val approvalAddress = bestRoute.approvalSpenderOrExecution
-        val actionRequired = approvalAddress?.let { approvalAddress ->
+        val actionRequired = approvalAddress?.let { spender ->
             val plugin = ChainRegistry[tokenIn.blockchainType]
-            val allowance = plugin?.eip20Allowance(tokenIn, approvalAddress)
-            plugin?.eip20ApproveAction(allowance, amountIn, approvalAddress, tokenIn)
+            val allowance = plugin?.eip20Allowance(tokenIn, spender)
+            plugin?.eip20ApproveAction(allowance, amountIn, spender, tokenIn)
         } ?: ChainRegistry[tokenOut.blockchainType]?.swapActivationAction(tokenOut)
 
         return SwapQuote(
@@ -453,111 +498,35 @@ class USwapProvider(
             amountIn = amountIn,
             actionRequired = actionRequired,
             estimationTime = bestRoute.estimatedTime?.total,
-            extraData = SwapQuoteExtraData(bestRoute)
+            extraData = SwapQuoteExtraData(bestRoute, sessionId),
         )
     }
 
-    // /v3/rate — read-only price/route comparison narrowed to this provider. Picks the route
-    // with the best expectedBuyAmount. On an Exolix ZEC pair it additionally fans out a
-    // shielded (ZEC.ZECSHIELDED) variant and keeps the better-priced one; the winning
-    // sell/buy asset travels back on the route so commitSwap can replay the exact variant.
+    // /v3/rate — read-only price/route comparison narrowed to this provider.
     private suspend fun rateBestRoute(
         tokenIn: Token,
         tokenOut: Token,
         amountIn: BigDecimal,
         slippage: BigDecimal,
-        providers: Set<String> = rateProviders,
+        sessionId: String?,
     ): UnstoppableAPI.Response.Route {
-        val usingDerivedIdentifiers = assetsMap.isEmpty()
-        val assetIn = assetsMap[tokenIn] ?: deriveIdentifier(tokenIn) ?: throw IllegalStateException("No identifier for tokenIn")
-        val assetOut = assetsMap[tokenOut] ?: deriveIdentifier(tokenOut) ?: throw IllegalStateException("No identifier for tokenOut")
-        val chainId = if (usingDerivedIdentifiers) chainIdByBlockchainType[tokenIn.blockchainType] else null
+        val key = rateBatchKey(tokenIn, tokenOut) ?: throw IllegalStateException("No identifier for pair")
 
         val request = UnstoppableAPI.Request.Rate(
-            sellAsset = assetIn,
-            buyAsset = assetOut,
+            sellAsset = key.sellAsset,
+            buyAsset = key.buyAsset,
             sellAmount = amountIn.toPlainString(),
             slippage = slippage,
-            providers = providers,
-            chainId = chainId,
+            providers = setOf(provider.id),
+            chainId = key.chainId,
         )
-        var bestRoute = unstoppableAPI.rate(request).routes?.maxByOrNull { it.expectedBuyAmountOrZero }
+        val response = executeRate(unstoppableAPI, request, sessionId)
+        return response.routes?.maxByOrNull { it.expectedBuyAmountOrZero }
             ?: throw NoSuchElementException("No routes")
-
-        if (provider == UProvider.Exolix) {
-            val requestAlternate = when {
-                tokenIn.blockchainType == BlockchainType.Zcash -> {
-                    request.copy(sellAsset = ZCASH_SHIELDED_ASSET)
-                }
-
-                tokenOut.blockchainType == BlockchainType.Zcash -> {
-                    request.copy(buyAsset = ZCASH_SHIELDED_ASSET)
-                }
-
-                else -> null
-            }
-
-            if (requestAlternate != null) {
-                try {
-                    val bestRouteAlternate = unstoppableAPI.rate(requestAlternate).routes?.maxByOrNull { it.expectedBuyAmountOrZero }
-                    if (bestRouteAlternate != null &&
-                        bestRouteAlternate.expectedBuyAmountOrZero >= bestRoute.expectedBuyAmountOrZero
-                    ) {
-                        bestRoute = bestRouteAlternate
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-
-                }
-            }
-        }
-
-        return bestRoute
-    }
-
-    // The server providers /v3/rate fans out over. A card normally quotes its one server provider;
-    // the Stellar card quotes the Stellar DEX set and keeps the best-priced route. STELLARBROKER
-    // itself is never requested: it has no service-fee mechanism, and its execution is a broker
-    // WebSocket session this app has no client for.
-    private val rateProviders: Set<String>
-        get() = when (provider) {
-            UProvider.Stellar -> STELLAR_ROUTE_PROVIDERS
-            else -> setOf(provider.id)
-        }
-
-    // The server provider /v3/preview is asked for. The Stellar card previews with the provider
-    // that won the rate fan-out — except for a third-party recipient: Aquarius settles on the
-    // trader's own account and Soroban routes deliver to the signing account only, so just the
-    // path-payment provider can serve one, and the fan-out is re-run over it when the winner is
-    // another.
-    private suspend fun previewProviderId(
-        tokenIn: Token,
-        tokenOut: Token,
-        amountIn: BigDecimal,
-        slippage: BigDecimal,
-        selectedRoute: UnstoppableAPI.Response.Route?,
-        recipient: io.horizontalsystems.walletkit.entities.Address?,
-        sourceAddress: String?,
-    ): String {
-        if (provider != UProvider.Stellar) return provider.id
-
-        val thirdPartyRecipient = recipient != null && recipient.hex != sourceAddress
-        val winner = selectedRoute?.providerId
-        if (winner != null && (!thirdPartyRecipient || winner in STELLAR_RECIPIENT_CAPABLE_PROVIDERS)) {
-            return winner
-        }
-
-        val providers = if (thirdPartyRecipient) STELLAR_RECIPIENT_CAPABLE_PROVIDERS else STELLAR_ROUTE_PROVIDERS
-        return rateBestRoute(tokenIn, tokenOut, amountIn, slippage, providers).providerId
-            ?: throw IllegalStateException("No Stellar route selected")
     }
 
     // /v3/preview — the committed route shape for this single provider, without creating an order.
-    // `sellAsset`/`buyAsset` replay the variant the rate quote chose (Exolix ZEC). The route must
-    // carry the token that [commit] later turns into an order; one without it cannot be executed.
     private suspend fun previewSwap(
-        providerId: String,
         tokenIn: Token,
         tokenOut: Token,
         amountIn: BigDecimal,
@@ -568,25 +537,39 @@ class USwapProvider(
         sellAsset: String?,
         buyAsset: String?,
         sendTransactionSettings: SendTransactionSettings?,
+        sessionId: String?,
+        destinationMemo: String? = null,
     ): UnstoppableAPI.Response.Route {
-        val usingDerivedIdentifiers = assetsMap.isEmpty()
-        val assetIn = sellAsset ?: assetsMap[tokenIn] ?: deriveIdentifier(tokenIn) ?: throw IllegalStateException("No identifier for tokenIn")
-        val assetOut = buyAsset ?: assetsMap[tokenOut] ?: deriveIdentifier(tokenOut) ?: throw IllegalStateException("No identifier for tokenOut")
-        val chainId = if (usingDerivedIdentifiers) chainIdByBlockchainType[tokenIn.blockchainType] else null
+        val key = rateBatchKey(tokenIn, tokenOut)
+        val assetIn = sellAsset ?: key?.sellAsset ?: throw IllegalStateException("No identifier for tokenIn")
+        val assetOut = buyAsset ?: key?.buyAsset ?: throw IllegalStateException("No identifier for tokenOut")
+        val chainId = key?.chainId
 
         val request = UnstoppableAPI.Request.Preview(
             sellAsset = assetIn,
             buyAsset = assetOut,
             sellAmount = amountIn.toPlainString(),
             slippage = slippage,
-            provider = providerId,
+            provider = provider.id,
             destinationAddress = destinationAddress,
             refundAddress = refundAddress,
             sourceAddress = sourceAddress,
             chainId = chainId,
             networkFee = UnstoppableAPI.Request.NetworkFee.of(tokenIn, sendTransactionSettings),
+            destinationMemo = destinationMemo.takeIf { provider == UProvider.HoudiniPrivate },
         )
-        val route = unstoppableAPI.preview(request)
+        val route = try {
+            USwapApiClient.executeWithRetry(
+                operation = "preview:${provider.id}",
+                maxAttempts = 3,
+                maxRetryAfterMs = 5_000L,
+            ) {
+                unstoppableAPI.preview(request, sessionId)
+            }
+        } catch (e: HttpException) {
+            parsePreviewHttpError(e)?.let { throw it }
+            throw e
+        }
 
         if (route.previewToken.isNullOrEmpty()) {
             throw IllegalStateException("Preview carries no token")
@@ -595,68 +578,53 @@ class USwapProvider(
         return route
     }
 
-    override suspend fun checkAmlAddresses(addresses: List<String>): Boolean? {
-        return unstoppableAPI.checkAddresses(addresses.joinToString(",")).passedAmlCheck
-    }
+    // ----- Exact-output / Private send / CrossPay -----
 
-    // ----- Private send (same-asset confidential transfer) -----
-
-    // The server-side id ("NEAR_CONFIDENTIAL"), matched against GET /providers by the
-    // private send stack. `id` is the app-side "u_…" form used in swap records.
+    // The server-side id ("NEAR", "HOUDINI_PRIVATE", ...), matched against GET /v3/providers.
     val serverProviderId: String get() = provider.id
 
     fun supportsPrivateSend(token: Token) = supports(token, token)
 
-    // /v3/rate in exact-output mode: same asset on both sides, buyAmount = what the recipient
-    // must receive. Returns the whole response so the caller can read providerErrors when no
-    // route comes back.
     suspend fun privateSendRate(
         token: Token,
         amountOut: BigDecimal,
         slippage: BigDecimal,
-    ): UnstoppableAPI.Response.Rate = exactOutputRate(token, token, amountOut, slippage)
+        sessionId: String? = null,
+    ): UnstoppableAPI.Response.Rate = exactOutputRate(token, token, amountOut, slippage, sessionId)
 
-    // /v3/rate in exact-output mode across assets (the CrossPay shape): buyAmount = what the
-    // recipient must receive in tokenOut, sellAmount comes back as the answer. Returns the
-    // whole response so the caller can read providerErrors when no route comes back.
     suspend fun exactOutputRate(
         tokenIn: Token,
         tokenOut: Token,
         amountOut: BigDecimal,
         slippage: BigDecimal,
+        sessionId: String? = null,
     ): UnstoppableAPI.Response.Rate {
-        val sellAsset = assetsMap[tokenIn] ?: deriveIdentifier(tokenIn) ?: throw IllegalStateException("No identifier for tokenIn")
-        val buyAsset = assetsMap[tokenOut] ?: deriveIdentifier(tokenOut) ?: throw IllegalStateException("No identifier for tokenOut")
-        val chainId = if (assetsMap.isEmpty()) chainIdByBlockchainType[tokenIn.blockchainType] else null
+        val key = rateBatchKey(tokenIn, tokenOut) ?: throw IllegalStateException("No identifier for pair")
 
-        return unstoppableAPI.rate(
-            UnstoppableAPI.Request.Rate(
-                sellAsset = sellAsset,
-                buyAsset = buyAsset,
+        return executeRate(
+            api = unstoppableAPI,
+            request = UnstoppableAPI.Request.Rate(
+                sellAsset = key.sellAsset,
+                buyAsset = key.buyAsset,
                 slippage = slippage,
                 providers = setOf(provider.id),
-                chainId = chainId,
+                chainId = key.chainId,
                 buyAmount = amountOut.toPlainString(),
-            )
+            ),
+            sessionId = sessionId,
         )
     }
 
-    // Previews in exact-output mode. `sourceAddress` is deliberately never sent: it is optional
-    // for transfer providers, and handing the provider the sender's address defeats the point
-    // of a private send. The committed route's execution later carries the deposit address and
-    // the exact amount to transfer.
     suspend fun privateSendPreview(
         token: Token,
         amountOut: BigDecimal,
         destinationAddress: String,
         refundAddress: String,
         slippage: BigDecimal,
+        sessionId: String? = null,
     ): UnstoppableAPI.Response.Route =
-        exactOutputPreview(token, token, amountOut, destinationAddress, refundAddress, slippage)
+        exactOutputPreview(token, token, amountOut, destinationAddress, refundAddress, slippage, includeSourceAddress = false, sessionId = sessionId)
 
-    // /v3/preview in exact-output mode across assets (the CrossPay shape): no order yet, the
-    // route carries the token [commitPreview] turns into one. With [includeSourceAddress] the
-    // swap screen's build-signal contract applies verbatim; private send keeps it off entirely.
     suspend fun exactOutputPreview(
         tokenIn: Token,
         tokenOut: Token,
@@ -665,10 +633,9 @@ class USwapProvider(
         refundAddress: String,
         slippage: BigDecimal,
         includeSourceAddress: Boolean = false,
+        sessionId: String? = null,
     ): UnstoppableAPI.Response.Route {
-        val sellAsset = assetsMap[tokenIn] ?: deriveIdentifier(tokenIn) ?: throw IllegalStateException("No identifier for tokenIn")
-        val buyAsset = assetsMap[tokenOut] ?: deriveIdentifier(tokenOut) ?: throw IllegalStateException("No identifier for tokenOut")
-        val chainId = if (assetsMap.isEmpty()) chainIdByBlockchainType[tokenIn.blockchainType] else null
+        val key = rateBatchKey(tokenIn, tokenOut) ?: throw IllegalStateException("No identifier for pair")
 
         val sourceAddress = if (includeSourceAddress && shouldIncludeSourceAddress(tokenIn)) {
             SwapHelper.getSendingAddressForToken(tokenIn)
@@ -676,19 +643,26 @@ class USwapProvider(
             null
         }
 
-        val route = unstoppableAPI.preview(
-            UnstoppableAPI.Request.Preview(
-                sellAsset = sellAsset,
-                buyAsset = buyAsset,
-                slippage = slippage,
-                provider = provider.id,
-                destinationAddress = destinationAddress,
-                refundAddress = refundAddress,
-                sourceAddress = sourceAddress,
-                chainId = chainId,
-                buyAmount = amountOut.toPlainString(),
+        val route = USwapApiClient.executeWithRetry(
+            operation = "exactOutputPreview:${provider.id}",
+            maxAttempts = 3,
+            maxRetryAfterMs = 5_000L,
+        ) {
+            unstoppableAPI.preview(
+                UnstoppableAPI.Request.Preview(
+                    sellAsset = key.sellAsset,
+                    buyAsset = key.buyAsset,
+                    slippage = slippage,
+                    provider = provider.id,
+                    destinationAddress = destinationAddress,
+                    refundAddress = refundAddress,
+                    sourceAddress = sourceAddress,
+                    chainId = key.chainId,
+                    buyAmount = amountOut.toPlainString(),
+                ),
+                sessionId = sessionId,
             )
-        )
+        }
 
         if (route.previewToken.isNullOrEmpty()) {
             throw IllegalStateException("Preview carries no token")
@@ -697,52 +671,27 @@ class USwapProvider(
         return route
     }
 
-    // /v3/commit for a route previewed here. Throws [UnstoppableAPI.CommitException] on refusal.
-    // The commit's `execution` carries the deposit address, amount and attachment.
-    suspend fun commitPreview(previewToken: String): UnstoppableAPI.Response.Commit {
-        // A token is spent by its first commit, whatever the outcome: a refused one may be retried
-        // server-side and run a second provider order, and an accepted one is replayed, which
-        // would fund the same order twice. Either way the screen no longer describes it.
-        if (!consumedPreviewTokens.add(previewToken)) {
-            throw UnstoppableAPI.CommitException(null, "refresh_required", "Preview already committed", null)
-        }
+    // /v3/commit for a route previewed here. Retries `409 in_progress` and `502`/`503`/`504`/`429`
+    // idempotently with the SAME `previewToken` before throwing [UnstoppableAPI.CommitException].
+    suspend fun commitPreview(
+        previewToken: String,
+        sessionId: String? = null,
+        inboundTxHash: String? = null,
+    ): UnstoppableAPI.Response.Commit = commitWithRetry(
+        api = unstoppableAPI,
+        previewToken = previewToken,
+        sessionId = sessionId,
+        inboundTxHash = inboundTxHash,
+        consumedTokens = consumedPreviewTokens,
+        inFlightTokens = inFlightPreviewTokens,
+    )
 
-        currentCoroutineContext().ensureActive()
-
-        val commit = try {
-            unstoppableAPI.commit(UnstoppableAPI.Request.Commit(previewToken))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            throw UnstoppableAPI.CommitException.from(e)
-        }
-
-        if (commit.status != "ok" || commit.uuid.isNullOrEmpty()) {
-            throw UnstoppableAPI.CommitException(null, commit.status, null, null)
-        }
-
-        return commit
-    }
-
-    /**
-     * The deposit transfer for a route committed in exact-output mode: exactly
-     * [depositAmount] (the route's execution.amount) to its deposit address, in the same
-     * per-chain shapes the swap confirmation uses — including the attachment
-     * deliverability rules. Chains that consume a server-built tx must have committed with
-     * the source address included, exactly as the swap flow does.
-     */
     fun depositTransactionData(
         tokenIn: Token,
         depositAmount: BigDecimal,
         route: UnstoppableAPI.Response.Route,
     ): SendTransactionData = getSendTransactionData(tokenIn, depositAmount, route)
 
-    /**
-     * The deposit transfer of exactly [depositAmount] to [depositAddress] carrying [attachment],
-     * for a route whose execution is known from its parts: a committed order's deposit, or the
-     * preview's stand-in address (with no attachment) the confirmation screen prices while the
-     * real one does not exist yet.
-     */
     fun depositTransactionData(
         tokenIn: Token,
         depositAmount: BigDecimal,
@@ -762,20 +711,20 @@ class USwapProvider(
         return getSendTransactionData(tokenIn, depositAmount, route)
     }
 
-    /**
-     * The address a sell of [tokenIn] through this provider is refunded to: the wallet's own
-     * address on the sell chain, which for ZEC is the transparent address unless the provider
-     * takes a unified refund (see [ZcashSellAddresses]). Exact-output flows name it too, so a
-     * CrossPay buffer refund follows the same policy as a swap refund.
-     */
-    suspend fun refundAddress(tokenIn: Token): String =
+    suspend fun refundAddress(
+        tokenIn: Token,
+        addressRules: UnstoppableAPI.Response.AddressRules? = null,
+    ): String =
         if (tokenIn.blockchainType == BlockchainType.Zcash) {
-            zcashSellAddresses(tokenIn).refund
+            zcashSellAddresses(tokenIn, addressRules).refund
         } else {
             SwapHelper.getReceiveAddressForToken(tokenIn)
         }
 
-    private suspend fun zcashSellAddresses(tokenIn: Token): ZcashSellAddresses =
+    private suspend fun zcashSellAddresses(
+        tokenIn: Token,
+        addressRules: UnstoppableAPI.Response.AddressRules?,
+    ): ZcashSellAddresses =
         ZcashSellAddresses.resolve(
             provider = provider,
             transparentAddress = { SwapHelper.getReceiveAddressForToken(tokenIn) },
@@ -783,7 +732,29 @@ class USwapProvider(
                 ChainRegistry[BlockchainType.Zcash]?.swapShieldedRefundAddress(tokenIn)
                     ?: throw IllegalStateException("Zcash support is not available")
             },
+            addressRules = addressRules,
         )
+
+    private suspend fun resolveOwnZcashDestination(
+        tokenOut: Token,
+        tokenIn: Token,
+        addressRules: UnstoppableAPI.Response.AddressRules?,
+    ): String {
+        val fallbackAllowsUnified = provider != UProvider.ThorChain &&
+            App.swapProviderInfoManager.deliversShieldedZcash(id, tokenIn)
+        val effectiveRule = ZcashSellAddresses.effectiveDestinationRule(
+            provider = provider,
+            serverRule = addressRules?.destination,
+            fallbackAllowsUnified = fallbackAllowsUnified,
+        )
+        val allowsUnified = effectiveRule?.allowsUnified ?: true
+        return if (allowsUnified) {
+            ChainRegistry[BlockchainType.Zcash]?.swapUnifiedReceiveAddress(tokenOut)
+                ?: throw IllegalStateException("Zcash support is not available")
+        } else {
+            SwapHelper.getReceiveAddressForToken(tokenOut)
+        }
+    }
 
     override suspend fun fetchFinalQuote(
         tokenIn: Token,
@@ -794,75 +765,153 @@ class USwapProvider(
         recipient: io.horizontalsystems.walletkit.entities.Address?,
         slippage: BigDecimal,
     ): SwapFinalQuote {
-        val selectedRoute = (swapQuote.extraData as? SwapQuoteExtraData)?.route
+        val extraData = swapQuote.extraData as? SwapQuoteExtraData
+        val selectedRoute = extraData?.route
+        val sessionId = extraData?.sessionId ?: UUID.randomUUID().toString()
+        val initialRules = selectedRoute?.addressRules
 
-        // The delivery address of a ZEC output depends on how this provider settles, which only
-        // /v3/providers says; a cold start with nothing cached must not fall back to transparent.
-        // Only awaited while nothing is stored: a stale cache still answers, and the hourly sync
-        // refreshes it on its own.
-        if (tokenOut.blockchainType == BlockchainType.Zcash && !App.swapProviderInfoManager.hasExecutionTypes) {
+        // Only wait for /v3/providers when route-level `addressRules` is absent and the provider
+        // could potentially deliver shielded ZEC (THORChain always requires transparent/TEX).
+        if (tokenOut.blockchainType == BlockchainType.Zcash &&
+            provider != UProvider.ThorChain &&
+            initialRules?.destination == null &&
+            !App.swapProviderInfoManager.hasExecutionTypes
+        ) {
             App.swapProviderInfoManager.sync()
         }
 
-        val destination = when {
-            recipient != null -> recipient.hex
+        val zcashFallbackAllowsUnified = tokenOut.blockchainType == BlockchainType.Zcash &&
+            provider != UProvider.ThorChain &&
+            App.swapProviderInfoManager.deliversShieldedZcash(id, tokenIn)
 
-            // A ZEC output goes to the wallet's unified address when the route delivers to a
-            // shielded receiver: Exolix's shielded variant, or a vault-settled provider (per its
-            // /v3/providers executionType), whose own Zcash client pays unified receivers.
-            tokenOut.blockchainType == BlockchainType.Zcash &&
-                    (routeDeliversShieldedZcash(swapQuote) || App.swapProviderInfoManager.deliversShieldedZcash(id, tokenIn)) -> {
-                ChainRegistry[BlockchainType.Zcash]?.swapUnifiedReceiveAddress(tokenOut)
-                    ?: throw IllegalStateException("Zcash support is not available")
+        suspend fun resolveAddresses(rules: UnstoppableAPI.Response.AddressRules?): Triple<String, String?, String> {
+            val destination = when {
+                recipient != null -> {
+                    if (tokenOut.blockchainType == BlockchainType.Zcash) {
+                        val effectiveRule = ZcashSellAddresses.effectiveDestinationRule(
+                            provider = provider,
+                            serverRule = rules?.destination,
+                            fallbackAllowsUnified = zcashFallbackAllowsUnified,
+                        )
+                        ZcashSellAddresses.validateDestination(recipient.hex, effectiveRule)
+                    }
+                    recipient.hex
+                }
+
+                tokenOut.blockchainType == BlockchainType.Zcash ->
+                    resolveOwnZcashDestination(tokenOut, tokenIn, rules)
+
+                else -> SwapHelper.getReceiveAddressForToken(tokenOut)
             }
 
-            else -> SwapHelper.getReceiveAddressForToken(tokenOut)
-        }
-
-        // sourceAddress is the build signal — send it only for chains whose server-built
-        // signed_transaction / thorchain_deposit tx we consume (by default EVM/Tron/TON/Solana,
-        // and Stellar on the Stellar DEX card), where it is also required for the tx `from`. For
-        // UTXO/Monero/Zano (and any token the host app opts out of) we omit it. A transfer
-        // route's deposit is built locally on every chain, whether or not the address was sent.
-        // A ZEC sell is the exception: its source and refund are one decision, the provider's
-        // refund policy (ZcashSellAddresses), independent of the build signal.
-        val sourceAddress: String?
-        val refundAddress: String
-        if (tokenIn.blockchainType == BlockchainType.Zcash) {
-            val addresses = zcashSellAddresses(tokenIn)
-            sourceAddress = addresses.source
-            refundAddress = addresses.refund
-        } else {
-            sourceAddress = if (shouldIncludeSourceAddress(tokenIn)) {
-                SwapHelper.getSendingAddressForToken(tokenIn)
+            val sourceAddress: String?
+            val refundAddress: String
+            if (tokenIn.blockchainType == BlockchainType.Zcash) {
+                val addresses = zcashSellAddresses(tokenIn, rules)
+                sourceAddress = addresses.source
+                refundAddress = addresses.refund
             } else {
-                null
+                sourceAddress = if (shouldIncludeSourceAddress(tokenIn)) {
+                    SwapHelper.getSendingAddressForToken(tokenIn)
+                } else {
+                    null
+                }
+                refundAddress = SwapHelper.getReceiveAddressForToken(tokenIn)
             }
-            refundAddress = SwapHelper.getReceiveAddressForToken(tokenIn)
+
+            return Triple(destination, sourceAddress, refundAddress)
         }
 
-        val previewProviderId = previewProviderId(tokenIn, tokenOut, amountIn, slippage, selectedRoute, recipient, sourceAddress)
+        var (destination, sourceAddress, refundAddress) = resolveAddresses(initialRules)
 
-        val bestRoute = previewSwap(
-            previewProviderId,
-            tokenIn,
-            tokenOut,
-            amountIn,
-            slippage,
-            destination,
-            sourceAddress,
-            refundAddress,
-            selectedRoute?.sellAsset,
-            selectedRoute?.buyAsset,
-            sendTransactionSettings,
+        val initialPreview = try {
+            previewSwap(
+                tokenIn = tokenIn,
+                tokenOut = tokenOut,
+                amountIn = amountIn,
+                slippage = slippage,
+                destinationAddress = destination,
+                sourceAddress = sourceAddress,
+                refundAddress = refundAddress,
+                sellAsset = selectedRoute?.sellAsset,
+                buyAsset = selectedRoute?.buyAsset,
+                sendTransactionSettings = sendTransactionSettings,
+                sessionId = sessionId,
+            )
+        } catch (e: UnstoppableAPI.PreviewAddressException) {
+            // Handle future server enforcement of ZEC addressRules:
+            // `400 { message, field, addressRules }`.
+            val returnedRules = e.addressRules
+            if (returnedRules != null &&
+                (tokenOut.blockchainType == BlockchainType.Zcash || tokenIn.blockchainType == BlockchainType.Zcash)
+            ) {
+                if (e.field == "destinationAddress" &&
+                    recipient != null &&
+                    returnedRules.destination?.allowsUnified == false
+                ) {
+                    throw SwapError.TransparentZcashRequired()
+                }
+                val retried = resolveAddresses(returnedRules)
+                destination = retried.first
+                sourceAddress = retried.second
+                refundAddress = retried.third
+                previewSwap(
+                    tokenIn = tokenIn,
+                    tokenOut = tokenOut,
+                    amountIn = amountIn,
+                    slippage = slippage,
+                    destinationAddress = destination,
+                    sourceAddress = sourceAddress,
+                    refundAddress = refundAddress,
+                    sellAsset = selectedRoute?.sellAsset,
+                    buyAsset = selectedRoute?.buyAsset,
+                    sendTransactionSettings = sendTransactionSettings,
+                    sessionId = sessionId,
+                )
+            } else {
+                throw e
+            }
+        }
+
+        // Enforce `addressRules.destination` returned on a `200 /v3/preview` response — and
+        // enforce the provider's transparent-ZEC invariant even when `/v3/preview` omits
+        // `addressRules` (e.g. THORChain never delivers shielded/unified ZEC).
+        val (enforcedRoute, enforcedDestination) = enforcePreviewZcashDestinationRules(
+            provider = provider,
+            tokenOutBlockchainType = tokenOut.blockchainType,
+            hasCustomRecipient = recipient != null,
+            destination = destination,
+            previewRoute = initialPreview,
+            fallbackAllowsUnified = zcashFallbackAllowsUnified,
+            resolveOwnDestination = { rules -> resolveOwnZcashDestination(tokenOut, tokenIn, rules) },
+            repreview = { updatedDestination ->
+                previewSwap(
+                    tokenIn = tokenIn,
+                    tokenOut = tokenOut,
+                    amountIn = amountIn,
+                    slippage = slippage,
+                    destinationAddress = updatedDestination,
+                    sourceAddress = sourceAddress,
+                    refundAddress = refundAddress,
+                    sellAsset = selectedRoute?.sellAsset,
+                    buyAsset = selectedRoute?.buyAsset,
+                    sendTransactionSettings = sendTransactionSettings,
+                    sessionId = sessionId,
+                )
+            },
         )
+        val bestRoute = enforcedRoute
+        destination = enforcedDestination
+
+        // Vault-settled providers (THORCHAIN, MAYACHAIN) MUST settle via `thorchain_deposit`;
+        // refuse any missing or downgraded execution method that would bypass memo/calldata checks.
+        ThorChainDepositRoute.requireVaultDeposit(provider, bestRoute.execution)
 
         // A THORChain-style deposit memo is what routes the outbound leg: a route without one
         // cannot be delivered, and one whose destination is not the recipient shown to the user
         // must not be signed.
-        bestRoute.execution?.takeIf { ThorChainDepositRoute.isVaultDeposit(it) }?.let { execution ->
-            val memo = execution.memo ?: throw IllegalStateException("No THORChain deposit memo")
-            ThorChainSwapMemo.requireDestination(memo, destination, tokenOut.blockchainType)
+        bestRoute.execution?.let { execution ->
+            ThorChainDepositRoute.requireMemoDestination(execution, destination, tokenOut.blockchainType)
         }
 
         val amountOut = bestRoute.expectedBuyAmountOrZero
@@ -890,9 +939,7 @@ class USwapProvider(
             // A transfer provider's deposit address exists only once the order does, so the
             // confirmation screen estimates the transfer against the server's stand-in account,
             // and [commit] rebuilds it for the real address. The screen shows no deposit address
-            // meanwhile: the stand-in must never be mistaken for one. Without a stand-in (some
-            // sell chains have none configured) there is nothing to estimate against, and the
-            // quote is shown without a network fee instead of being refused.
+            // meanwhile: the stand-in must never be mistaken for one.
             bestRoute.stubDepositAddress?.takeIf { it.isNotBlank() }?.let { stub ->
                 getSendTransactionData(tokenIn, amountIn, bestRoute.copy(execution = transferExecution(stub, estimationAttachment(tokenIn))))
             }
@@ -924,6 +971,7 @@ class USwapProvider(
                 route = bestRoute,
                 tokenIn = tokenIn,
                 amountIn = amountIn,
+                sessionId = sessionId,
             ),
             mevProtectionAllowed = SwapMevProtection.allowedForRoute(execution, tokenIn, tokenOut),
         )
@@ -959,17 +1007,17 @@ class USwapProvider(
         val context = finalQuote.providerContext as? PreviewContext
             ?: throw SwapCommitFailedException(SwapCommitFailure.Failed, IllegalStateException("Quote was not previewed"))
 
-        // A consumed token can never create a second order (the server replays the first), but
-        // committing it again would hand back a deposit the screen no longer describes.
-        if (!consumedPreviewTokens.add(context.previewToken)) {
-            throw SwapCommitFailedException(SwapCommitFailure.RefreshRequired)
-        }
-
         // commit has side effects: never create an order from a cancelled task
         currentCoroutineContext().ensureActive()
 
         val commit = try {
-            unstoppableAPI.commit(UnstoppableAPI.Request.Commit(context.previewToken))
+            commitWithRetry(
+                api = unstoppableAPI,
+                previewToken = context.previewToken,
+                sessionId = context.sessionId,
+                consumedTokens = consumedPreviewTokens,
+                inFlightTokens = inFlightPreviewTokens,
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -989,13 +1037,17 @@ class USwapProvider(
                 if (context.route.execution == null) {
                     throw SwapCommitFailedException(SwapCommitFailure.Failed, IllegalStateException("Commit returned no deposit"))
                 }
-                return SwapCommitment(finalQuote.copy(providerSwapId = uuid, providerContext = null), uuid)
+                return SwapCommitment(
+                    quote = finalQuote.copy(providerSwapId = uuid, providerContext = null),
+                    providerSwapId = uuid,
+                    sessionId = context.sessionId,
+                )
             }
 
         try {
             // A signed / thorchain preview already carries its final transaction; a different one
             // at commit would mean signing something the user never reviewed. Only a plain transfer
-            // is ever rebuilt here, from its deposit address and attachment.
+            // is ever rebuilt here, from its deposit address, amount, and attachment.
             val previewedExecution = context.route.execution
             if (previewedExecution != null && previewedExecution.method != "transfer") {
                 throw IllegalStateException("Commit replaced a ${previewedExecution.method} execution")
@@ -1010,12 +1062,20 @@ class USwapProvider(
                 throw IllegalStateException("Commit lowered the guaranteed amount")
             }
 
-            // The transfer moves the amount the user saw; the commit's sellAmount is not consulted.
+            // Honor `execution.amount` / `commit.sellAmount` (critical for transfer providers that
+            // encode an order reference into the deposit amount, such as THORCHAIN_MEMOLESS).
+            val committedAmount = resolveCommittedTransferAmount(
+                previewedAmountIn = context.amountIn,
+                executionAmountRaw = execution.amount,
+                commitSellAmount = commit.sellAmount,
+            )
+
             val route = context.route.merging(commit)
             val quote = finalQuote.copy(
+                amountIn = committedAmount,
                 amountOut = route.expectedBuyAmountOrZero,
                 amountOutMin = route.minBuyAmount,
-                sendTransactionData = getSendTransactionData(context.tokenIn, context.amountIn, route),
+                sendTransactionData = getSendTransactionData(context.tokenIn, committedAmount, route),
                 providerSwapId = uuid,
                 depositAddress = execution.resolvedDepositAddress(),
                 depositMemo = execution
@@ -1023,7 +1083,7 @@ class USwapProvider(
                     ?.resolvedMemo(),
                 providerContext = null,
             )
-            return SwapCommitment(quote, uuid)
+            return SwapCommitment(quote, uuid, context.sessionId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SwapCommitFailedException) {
@@ -1034,22 +1094,30 @@ class USwapProvider(
         }
     }
 
-    override suspend fun reportInboundTxHash(providerSwapId: String, txHash: String) {
-        unstoppableAPI.signed(UnstoppableAPI.Request.Signed(providerSwapId, txHash))
+    override suspend fun reportInboundTxHash(providerSwapId: String, txHash: String, sessionId: String?) {
+        USwapApiClient.executeWithRetry(
+            operation = "signed:${provider.id}",
+            maxAttempts = 5,
+        ) {
+            unstoppableAPI.signed(UnstoppableAPI.Request.Signed(providerSwapId, txHash), sessionId)
+        }
     }
 
-    // What [commit] needs from the preview: the token to commit and the route to rebuild a transfer
-    // provider's deposit from once the real address arrives.
-    private class PreviewContext(
+    // What [commit] needs from the preview: the token to commit, session id, and the route to
+    // rebuild a transfer provider's deposit once the real address arrives.
+    internal class PreviewContext(
         val previewToken: String,
         val route: UnstoppableAPI.Response.Route,
         val tokenIn: Token,
         val amountIn: BigDecimal,
+        val sessionId: String?,
     )
 
-    // Tokens already handed to /v3/commit. Shared by every instance: a token is bound to the
-    // provider that previewed it, and the registry holds one instance per provider.
+    // Tokens that have reached a terminal commit outcome, plus tokens currently in flight.
+    // Tokens returning retryable `409 in_progress` or `502` are NOT added to consumedPreviewTokens
+    // so idempotent retries can reuse the exact same `previewToken`.
     private val consumedPreviewTokens: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    private val inFlightPreviewTokens: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     // A deposit attachment the chain cannot deliver readably must fail the route rather than
     // be silently kept local (Monero user note) or sent encrypted (Zano comment, shielded
@@ -1066,7 +1134,7 @@ class USwapProvider(
         return memo
     }
 
-    private fun getSendTransactionData(
+    internal fun getSendTransactionData(
         tokenIn: Token,
         amountIn: BigDecimal,
         bestRoute: UnstoppableAPI.Response.Route,
@@ -1101,7 +1169,7 @@ class USwapProvider(
 
             return SendTransactionData.Evm(
                 transactionData = transactionData,
-                gasLimit = signable.gas?.let { java.math.BigInteger(it.stripHexPrefix(), 16).toLong() },
+                gasLimit = signable.gas?.let { BigInteger(it.stripHexPrefix(), 16).toLong() },
             )
         }
 
@@ -1114,9 +1182,9 @@ class USwapProvider(
             BlockchainType.ECash,
                 -> {
                 // A vault deposit (thorchain_deposit) refunds to the transaction's first input and
-                // cannot pay a taproot address, so it spends only non-taproot UTXOs and returns
-                // change to the first input. Every other route is a plain send, which only the
-                // providers flagged for it accept.
+                // cannot pay a taproot address, so it spends only non-taproot UTXOs (and P2PKH-only
+                // on Dogecoin) and returns change to the first input. Every other route is a plain
+                // send, which only the providers flagged for it accept.
                 val vaultDeposit = ThorChainDepositRoute.isVaultDeposit(execution)
                 if (!vaultDeposit && !provider.supportsSimpleUtxoTransactions) {
                     throw IllegalStateException("Only simple BTC tx providers are supported")
@@ -1129,7 +1197,7 @@ class USwapProvider(
                     memo = resolvedDeliverableMemo(execution, blockchainType),
                     amount = amountIn,
                     changeToFirstInput = vaultDeposit,
-                    utxoFilters = if (vaultDeposit) VAULT_DEPOSIT_UTXO_FILTERS else UtxoFilters(),
+                    utxoFilters = if (vaultDeposit) vaultDepositUtxoFilters(blockchainType) else UtxoFilters(),
                 )
             }
 
@@ -1196,9 +1264,8 @@ class USwapProvider(
             }
 
             BlockchainType.Stellar -> {
-                // Server-built XDR envelope (signed_transaction — Axelar ITS' Stellar leg):
-                // sign and submit it. Otherwise a deposit-address transfer (P2P providers)
-                // with the provider's binding memo.
+                // Server-built XDR envelope (signed_transaction — STELLAR_DEX and Axelar ITS):
+                // sign and submit it. Otherwise a deposit-address transfer with the binding memo.
                 execution.primarySignable?.takeIf { it.kind == "stellar" }?.xdr?.let { xdr ->
                     return SendTransactionData.Stellar.WithTransactionEnvelope(xdr)
                 }
@@ -1322,19 +1389,404 @@ class USwapProvider(
         throw IllegalArgumentException("Not supported blockchainType: $blockchainType")
     }
 
-    companion object {
-        /**
-         * Whether the route a quote selected delivers ZEC to a shielded receiver on its own,
-         * whatever the provider's execution type: Exolix's shielded variant does. The recipient
-         * rule and the delivery address must agree on it.
-         */
-        fun routeDeliversShieldedZcash(swapQuote: SwapQuote): Boolean =
-            (swapQuote.extraData as? SwapQuoteExtraData)?.route?.buyAsset == ZCASH_SHIELDED_ASSET
+    data class RateBatchKey(
+        val sellAsset: String,
+        val buyAsset: String,
+        val chainId: String?,
+    )
 
-        // The server's chain identifiers. Shared: instances resolve tokens through it, and the
-        // private send stack uses it to recognise a committed route's execution.chain — which is
-        // sometimes a chain id ("56") and sometimes a name ("bsc"), so only a recognised chain
-        // resolving to a DIFFERENT blockchain counts as a mismatch there.
+    companion object {
+        private const val TAG = "USwapProvider"
+        private const val CACHE_VERSION_PREFIX = "tcv3:"
+        private val gson = Gson()
+
+        /**
+         * Groups eligible [USwapProvider]s sharing the same `(sellAsset, buyAsset, chainId)` so
+         * [SwapQuoteService] sends one batched `POST /v3/rate` per distinct asset encoding
+         * instead of N separate requests.
+         */
+        fun groupRateBatches(
+            providers: List<USwapProvider>,
+            tokenIn: Token,
+            tokenOut: Token,
+        ): Map<RateBatchKey, List<USwapProvider>> {
+            val grouped = linkedMapOf<RateBatchKey, MutableList<USwapProvider>>()
+            for (provider in providers) {
+                val key = provider.rateBatchKey(tokenIn, tokenOut) ?: continue
+                grouped.getOrPut(key) { mutableListOf() }.add(provider)
+            }
+            return grouped
+        }
+
+        /**
+         * Executes `POST /v3/rate` with `429 Retry-After` and `502`/`503`/`504` backoff, and
+         * parses HTTP `404 { "providerErrors": [...] }` (TC Aggregator v3 zero-route response)
+         * into a normal [UnstoppableAPI.Response.Rate] instead of throwing.
+         */
+        suspend fun executeRate(
+            api: UnstoppableAPI,
+            request: UnstoppableAPI.Request.Rate,
+            sessionId: String? = null,
+            delayFn: suspend (Long) -> Unit = { delay(it) },
+        ): UnstoppableAPI.Response.Rate = try {
+            USwapApiClient.executeWithRetry(
+                operation = "rate",
+                maxAttempts = 3,
+                maxRetryAfterMs = 5_000L,
+                delayFn = delayFn,
+            ) {
+                api.rate(request, sessionId)
+            }
+        } catch (e: HttpException) {
+            if (e.code() == 404) {
+                parseRateErrorBody(e) ?: UnstoppableAPI.Response.Rate(routes = emptyList(), providerErrors = emptyList())
+            } else {
+                throw e
+            }
+        }
+
+        internal fun parseRateErrorBody(error: HttpException): UnstoppableAPI.Response.Rate? {
+            val body = runCatching { error.response()?.errorBody()?.string() }.getOrNull() ?: return null
+            return runCatching {
+                gson.fromJson(body, UnstoppableAPI.Response.Rate::class.java)
+            }.getOrNull()?.let { parsed ->
+                UnstoppableAPI.Response.Rate(
+                    routes = parsed.routes ?: emptyList(),
+                    providerErrors = parsed.providerErrors ?: emptyList(),
+                )
+            }
+        }
+
+        /**
+         * Enforces ZEC destination rules on a `200 /v3/preview` response — honoring both server
+         * `addressRules.destination` and the provider's transparent-ZEC invariant when `/v3/preview`
+         * omits `addressRules` (notably [UProvider.ThorChain], which never delivers unified ZEC):
+         * - Custom recipient violating the effective rule -> throws [SwapError.TransparentZcashRequired].
+         * - Own wallet violating the effective rule -> resolves a compliant own address and
+         *   re-previews once, then verifies the re-previewed route as well.
+         */
+        internal suspend fun enforcePreviewZcashDestinationRules(
+            provider: UProvider = UProvider.Maya,
+            tokenOutBlockchainType: BlockchainType,
+            hasCustomRecipient: Boolean,
+            destination: String,
+            previewRoute: UnstoppableAPI.Response.Route,
+            fallbackAllowsUnified: Boolean = provider != UProvider.ThorChain,
+            resolveOwnDestination: suspend (UnstoppableAPI.Response.AddressRules) -> String,
+            repreview: suspend (String) -> UnstoppableAPI.Response.Route,
+        ): Pair<UnstoppableAPI.Response.Route, String> {
+            if (tokenOutBlockchainType != BlockchainType.Zcash) {
+                return previewRoute to destination
+            }
+            val rules = previewRoute.addressRules
+            val destinationRule = ZcashSellAddresses.effectiveDestinationRule(
+                provider = provider,
+                serverRule = rules?.destination,
+                fallbackAllowsUnified = fallbackAllowsUnified,
+            ) ?: return previewRoute to destination
+
+            if (ZcashSellAddresses.isAllowedDestination(destination, destinationRule)) {
+                return previewRoute to destination
+            }
+            if (hasCustomRecipient) {
+                throw SwapError.TransparentZcashRequired()
+            }
+            val effectiveRules = rules?.copy(destination = destinationRule)
+                ?: UnstoppableAPI.Response.AddressRules(destination = destinationRule)
+            val updatedDestination = resolveOwnDestination(effectiveRules)
+            if (updatedDestination == destination || !ZcashSellAddresses.isAllowedDestination(updatedDestination, destinationRule)) {
+                throw SwapError.TransparentZcashRequired()
+            }
+            val updatedRoute = repreview(updatedDestination)
+            val updatedRule = ZcashSellAddresses.effectiveDestinationRule(
+                provider = provider,
+                serverRule = updatedRoute.addressRules?.destination,
+                fallbackAllowsUnified = fallbackAllowsUnified,
+            )
+            ZcashSellAddresses.validateDestination(updatedDestination, updatedRule)
+            return updatedRoute to updatedDestination
+        }
+
+        /**
+         * Sends ONE batched `POST /v3/rate` for [providers] sharing [batchKey] and concurrently
+         * builds the winning route per provider into [SwapProviderQuote]s carrying [sessionId].
+         * Per-provider failures (e.g. an allowance RPC error on one provider) are isolated so
+         * the remaining providers in the batch still return quotes.
+         */
+        suspend fun fetchBatchQuotes(
+            providers: List<USwapProvider>,
+            batchKey: RateBatchKey,
+            tokenIn: Token,
+            tokenOut: Token,
+            amountIn: BigDecimal,
+            sessionId: String?,
+            slippage: BigDecimal = IMultiSwapProvider.DEFAULT_SLIPPAGE,
+            delayFn: suspend (Long) -> Unit = { delay(it) },
+            quoteBuilder: suspend (USwapProvider, UnstoppableAPI.Response.Route) -> SwapQuote = { provider, route ->
+                provider.buildSwapQuote(tokenIn, tokenOut, amountIn, route, sessionId)
+            },
+        ): List<SwapProviderQuote> {
+            if (providers.isEmpty()) return emptyList()
+            val api = providers.first().unstoppableAPI
+            val request = UnstoppableAPI.Request.Rate(
+                sellAsset = batchKey.sellAsset,
+                buyAsset = batchKey.buyAsset,
+                sellAmount = amountIn.toPlainString(),
+                slippage = slippage,
+                providers = providers.map { it.serverProviderId }.toSet(),
+                chainId = batchKey.chainId,
+            )
+            val response = executeRate(api, request, sessionId, delayFn)
+            val routesByProvider = response.routes.orEmpty()
+                .mapNotNull { route -> route.providerId?.uppercase()?.let { it to route } }
+                .groupBy({ it.first }, { it.second })
+
+            return coroutineScope {
+                providers.mapNotNull { provider ->
+                    val bestRoute = routesByProvider[provider.serverProviderId.uppercase()]
+                        ?.maxByOrNull { it.expectedBuyAmountOrZero }
+                        ?: return@mapNotNull null
+                    async {
+                        try {
+                            val swapQuote = quoteBuilder(provider, bestRoute)
+                            SwapProviderQuote(provider = provider, swapQuote = swapQuote)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            runCatching { Log.e(TAG, "buildSwapQuote failed for ${provider.id}: ${e.message}", e) }
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+        }
+
+        /**
+         * Resolves the exact deposit amount for a committed `transfer` execution:
+         * prefers `execution.amount`, then `commit.sellAmount`, then [previewedAmountIn].
+         * Refuses non-positive amounts or any commit asking for MORE than [previewedAmountIn].
+         */
+        internal fun resolveCommittedTransferAmount(
+            previewedAmountIn: BigDecimal,
+            executionAmountRaw: String?,
+            commitSellAmount: BigDecimal?,
+        ): BigDecimal {
+            val executionAmount = executionAmountRaw?.let {
+                it.trim().toBigDecimalOrNull()
+                    ?: throw IllegalStateException("Commit returned invalid execution.amount: $it")
+            }
+            val resolved = executionAmount ?: commitSellAmount ?: previewedAmountIn
+            if (resolved <= BigDecimal.ZERO) {
+                throw IllegalStateException("Commit returned non-positive deposit amount")
+            }
+            if (resolved > previewedAmountIn) {
+                throw SwapCommitFailedException(
+                    SwapCommitFailure.RateChanged,
+                    IllegalStateException("Commit raised deposit amount above previewed amount"),
+                )
+            }
+            return resolved
+        }
+
+        /**
+         * Idempotently commits [previewToken] against `POST /v3/commit`, retrying `409 in_progress`,
+         * `429 Retry-After`, and `502`/`503`/`504` with the EXACT SAME `previewToken` without
+         * burning [consumedTokens] until a terminal outcome is reached.
+         */
+        internal suspend fun commitWithRetry(
+            api: UnstoppableAPI,
+            previewToken: String,
+            sessionId: String? = null,
+            inboundTxHash: String? = null,
+            consumedTokens: MutableSet<String> = Collections.synchronizedSet(mutableSetOf()),
+            inFlightTokens: MutableSet<String> = Collections.synchronizedSet(mutableSetOf()),
+            maxAttempts: Int = 5,
+            baseDelayMs: Long = 500L,
+            delayFn: suspend (Long) -> Unit = { delay(it) },
+        ): UnstoppableAPI.Response.Commit {
+            if (previewToken in consumedTokens) {
+                throw UnstoppableAPI.CommitException(null, "refresh_required", "Preview already committed", null)
+            }
+            if (!inFlightTokens.add(previewToken)) {
+                throw UnstoppableAPI.CommitException(409, "in_progress", "Preview commit already in progress", null)
+            }
+
+            try {
+                var attempt = 1
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        val commit = api.commit(
+                            UnstoppableAPI.Request.Commit(previewToken, inboundTxHash),
+                            sessionId,
+                        )
+                        if (commit.status != "ok" || commit.uuid.isNullOrEmpty()) {
+                            consumedTokens.add(previewToken)
+                            throw UnstoppableAPI.CommitException(null, commit.status, null, null)
+                        }
+                        consumedTokens.add(previewToken)
+                        return commit
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        val commitException = UnstoppableAPI.CommitException.from(e)
+                        val isInProgress = commitException.httpStatus == 409 && commitException.status == "in_progress"
+                        val isTransientHttp = commitException.httpStatus in setOf(429, 502, 503, 504) &&
+                            commitException.status != "provider_error"
+                        val isRetryable = isInProgress || isTransientHttp || e is java.io.IOException
+
+                        if (isRetryable && attempt < maxAttempts) {
+                            val waitMs = if (commitException.httpStatus == 429) {
+                                USwapApiClient.parseRetryAfterMs(
+                                    headerValue = (e as? HttpException)?.response()?.headers()?.get(USwapApiClient.HEADER_RETRY_AFTER),
+                                    defaultDelayMs = USwapApiClient.backoffDelayMs(1_000L, attempt),
+                                )
+                            } else if (isInProgress) {
+                                USwapApiClient.backoffDelayMs(baseDelayMs, attempt)
+                            } else {
+                                USwapApiClient.backoffDelayMs(1_000L, attempt)
+                            }
+                            delayFn(waitMs)
+                            attempt++
+                            continue
+                        }
+
+                        if (!isRetryable) {
+                            consumedTokens.add(previewToken)
+                        }
+                        throw commitException
+                    }
+                }
+            } finally {
+                inFlightTokens.remove(previewToken)
+            }
+        }
+
+        /**
+         * Normalizes a [TokenQuery] so EVM contract addresses always use lowercase (matching
+         * the coin database) while case-sensitive chains (Tron, Solana, Stellar, ...) stay verbatim.
+         */
+        fun normalizeTokenQuery(query: TokenQuery): TokenQuery {
+            val type = query.tokenType
+            if (!query.blockchainType.isEvm || type !is TokenType.Eip20) return query
+            val lower = type.address.lowercase()
+            return if (lower == type.address) query else TokenQuery(query.blockchainType, TokenType.Eip20(lower))
+        }
+
+        /**
+         * The key a catalog entry is stored and looked up under. An EVM contract address is spelled
+         * two ways, checksummed by the server and lowercase by the coin database, so it is keyed in
+         * one case; every other token query is keyed by its id as is.
+         */
+        fun catalogKey(query: TokenQuery): String = normalizeTokenQuery(query).id
+
+        internal fun parsePreviewHttpError(error: HttpException): Exception? {
+            if (error.code() != 400 && error.code() != 403) return null
+            val body = runCatching { error.response()?.errorBody()?.string() }.getOrNull() ?: return null
+            val json = runCatching { JsonParser.parseString(body) }.getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                ?: return null
+
+            if (error.code() == 403) {
+                val errorCode = json.get("errorCode")?.takeIf { it.isJsonPrimitive }?.asString
+                if (errorCode != "addressBlacklisted") return null
+                val serverMessage = listOf("message", "error")
+                    .firstNotNullOfOrNull { key -> json.get(key)?.takeIf { it.isJsonPrimitive }?.asString }
+                return SwapError.AddressBlacklisted(serverMessage)
+            }
+
+            // HTTP 400 address / addressRules refusal.
+            val field = json.get("field")?.takeIf { it.isJsonPrimitive }?.asString
+            val message = json.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+            val addressRules = json.get("addressRules")?.takeIf { it.isJsonObject }?.let {
+                runCatching { gson.fromJson(it, UnstoppableAPI.Response.AddressRules::class.java) }.getOrNull()
+            }
+            if ((field != null && message != null) || addressRules != null) {
+                return UnstoppableAPI.PreviewAddressException(
+                    message = message.orEmpty(),
+                    field = field.orEmpty(),
+                    addressRules = addressRules,
+                    cause = error,
+                )
+            }
+            return null
+        }
+
+        internal fun isAddressBlacklisted(error: HttpException): Boolean {
+            if (error.code() != 403) return false
+            val body = runCatching { error.response()?.errorBody()?.string() }.getOrNull() ?: return false
+            val json = runCatching { JsonParser.parseString(body) }.getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                ?: return false
+            val errorCode = json.get("errorCode")?.takeIf { it.isJsonPrimitive }?.asString
+            return errorCode == "addressBlacklisted"
+        }
+
+        internal fun parseAddressRulesError(error: HttpException): UnstoppableAPI.Response.AddressRulesError? {
+            if (error.code() != 400) return null
+            val body = runCatching { error.response()?.errorBody()?.string() }.getOrNull() ?: return null
+            return runCatching {
+                gson.fromJson(body, UnstoppableAPI.Response.AddressRulesError::class.java)
+            }.getOrNull()?.takeIf { it.addressRules != null }
+        }
+
+        /**
+         * Returns whether a quoted route's server-published `addressRules.destination` allows a
+         * unified ZEC address, or `null` when the route carries no `addressRules.destination`.
+         */
+        fun routeZcashDestinationAllowsUnified(swapQuote: SwapQuote): Boolean? =
+            (swapQuote.extraData as? SwapQuoteExtraData)?.route?.addressRules?.destination?.allowsUnified
+
+        /**
+         * Resolves `execution.chain` from `/v3/preview` or `/v3/commit` to a [BlockchainType].
+         *
+         * THORChain Aggregator v3 sends chain CODEs (`"ETH"`, `"BTC"`, `"BSC"`, `"SOL"`, `"XLM"`,
+         * `"MAYA"`, `"THOR"`, etc.) in `execution.chain`, NOT numeric/slug request `chainId`s;
+         * checking both maps catches real chain mismatches cleanly.
+         */
+        fun executionChainBlockchainType(chain: String): BlockchainType? {
+            val trimmed = chain.trim()
+            if (trimmed.isEmpty()) return null
+            return chainCodeBlockchainTypes[trimmed.uppercase()] ?: chainIdBlockchainTypes[trimmed]
+        }
+
+        val chainCodeBlockchainTypes: Map<String, BlockchainType> = mapOf(
+            "ETH" to BlockchainType.Ethereum,
+            "BSC" to BlockchainType.BinanceSmartChain,
+            "BNB" to BlockchainType.BinanceSmartChain,
+            "POL" to BlockchainType.Polygon,
+            "MATIC" to BlockchainType.Polygon,
+            "AVAX" to BlockchainType.Avalanche,
+            "OP" to BlockchainType.Optimism,
+            "ARB" to BlockchainType.ArbitrumOne,
+            "BASE" to BlockchainType.Base,
+            "GNO" to BlockchainType.Gnosis,
+            "ROBINHOOD" to BlockchainType.RobinhoodChain,
+            "ARC" to BlockchainType.Arc,
+            "CRO" to EvmNetworkCatalog.cronos,
+            "BLAST" to EvmNetworkCatalog.blast,
+            "MANTLE" to EvmNetworkCatalog.mantle,
+            "SEI" to EvmNetworkCatalog.sei,
+            "HYPEREVM" to EvmNetworkCatalog.hyperEvm,
+            "BTC" to BlockchainType.Bitcoin,
+            "BCH" to BlockchainType.BitcoinCash,
+            "XEC" to BlockchainType.ECash,
+            "LTC" to BlockchainType.Litecoin,
+            "DOGE" to BlockchainType.Dogecoin,
+            "DASH" to BlockchainType.Dash,
+            "ZEC" to BlockchainType.Zcash,
+            "XMR" to BlockchainType.Monero,
+            "ZANO" to BlockchainType.Zano,
+            "SOL" to BlockchainType.Solana,
+            "TRON" to BlockchainType.Tron,
+            "TRX" to BlockchainType.Tron,
+            "TON" to BlockchainType.Ton,
+            "XLM" to BlockchainType.Stellar,
+            "XRP" to BlockchainType.Xrp,
+            "NEAR" to BlockchainType.Near,
+            "THOR" to BlockchainType.Thorchain,
+            "MAYA" to BlockchainType.Mayachain,
+        )
+
+        // The server's chain identifiers (used in /v3/tokens `chainId` and /v3/providers `supportedChainIds`).
         val chainIdBlockchainTypes = mapOf(
             "43114" to BlockchainType.Avalanche,
             "10" to BlockchainType.Optimism,
@@ -1368,33 +1820,12 @@ class USwapProvider(
             "999" to EvmNetworkCatalog.hyperEvm,
             "thorchain-1" to BlockchainType.Thorchain,
             "mayachain-mainnet-v1" to BlockchainType.Mayachain,
-//            "" to BlockchainType.Fantom,
-//            "" to BlockchainType.ZkSync,
         )
-
-        // Exolix's shielded Zcash route. Internal routing detail — the app always quotes ZEC.ZEC
-        // and lets the server expand it into this shielded variant.
-        private const val ZCASH_SHIELDED_ASSET = "ZEC.ZECSHIELDED"
 
         // Wrapped-SOL mint — the JUPITER server adapter reads it as native SOL.
         private const val WSOL_MINT = "So11111111111111111111111111111111111111112"
 
-        // Inputs a THORChain-family vault can refund to, and the input count its observers accept.
-        private val VAULT_DEPOSIT_UTXO_FILTERS = UtxoFilters(
-            scriptTypes = listOf(ScriptType.P2PKH, ScriptType.P2WPKHSH, ScriptType.P2WPKH),
-            maxOutputsCountForInputs = 10,
-        )
-
-        // The Stellar card's fan-out set, and the subset whose execution can deliver to an
-        // address other than the trading account (see previewProviderId).
-        private val STELLAR_ROUTE_PROVIDERS = setOf("SOROSWAP", "AQUARIUS", "STELLAR_DEX")
-        private val STELLAR_RECIPIENT_CAPABLE_PROVIDERS = setOf("STELLAR_DEX")
-
-        // LI.FI has no token list, so assets are encoded self-describingly as `<CHAIN>.<address>`
-        // (see `deriveIdentifier`). This maps each supported EVM chain to the server's chain
-        // code — the prefix the server's LI.FI resolver expects. Solana and Tron are handled
-        // inline (`SOL.` / `TRON.` prefixes) since their address formats aren't the EVM
-        // `0xeee…`/contract shape.
+        // LI.FI has no token list, so assets are encoded self-describingly as `<CHAIN>.<address>`.
         private val lifiChainCodes = mapOf(
             BlockchainType.Ethereum to "ETH",
             BlockchainType.Polygon to "POL",
@@ -1403,12 +1834,21 @@ class USwapProvider(
             BlockchainType.Base to "BASE",
             BlockchainType.Avalanche to "AVAX",
             BlockchainType.BinanceSmartChain to "BSC",
+            BlockchainType.Gnosis to "GNO",
             BlockchainType.RobinhoodChain to "ROBINHOOD",
             BlockchainType.Arc to "ARC",
+            EvmNetworkCatalog.cronos to "CRO",
+            EvmNetworkCatalog.blast to "BLAST",
+            EvmNetworkCatalog.mantle to "MANTLE",
+            EvmNetworkCatalog.sei to "SEI",
+            EvmNetworkCatalog.hyperEvm to "HYPEREVM",
         )
     }
 
-    data class SwapQuoteExtraData(val route: UnstoppableAPI.Response.Route) : SwapQuote.ExtraData
+    data class SwapQuoteExtraData(
+        val route: UnstoppableAPI.Response.Route,
+        val sessionId: String? = null,
+    ) : SwapQuote.ExtraData
 }
 
 interface UnstoppableAPI {
@@ -1417,87 +1857,67 @@ interface UnstoppableAPI {
 
     @GET("tokens")
     suspend fun tokens(
-        @Query("provider") provider: String
+        @Query("provider") provider: String,
     ): Response.Tokens
 
-    // /v3/rate — read-only, prices the swap across the requested providers. Returns
-    // { routes: [...] } with economics only — no execution, no uuid.
+    // /v3/rate — read-only, prices the swap across the requested providers (60 req/min IP limit).
+    // Returns { routes, providerErrors } on 200, or 404 { providerErrors } when 0 routes match.
     @POST("rate")
     suspend fun rate(
         @Body request: Request.Rate,
+        @Header(USwapApiClient.HEADER_SESSION_ID) sessionId: String? = null,
     ): Response.Rate
 
-    // /v3/preview — builds the committed route shape for ONE provider without creating anything,
-    // so it can be re-run on every refresh, fee edit or slippage change. Returns the route with a
-    // `previewToken` and no `uuid`. For transfer providers the route carries no `execution` yet
-    // (the deposit address only exists once the order does), only an optional `stubDepositAddress`.
+    // /v3/preview — builds the committed route shape for ONE provider without side effects
+    // (no fixed rate limit). Returns a Route carrying `previewToken` and non-transfer `execution`
+    // (or `stubDepositAddress` for transfer providers).
     @POST("preview")
     suspend fun preview(
         @Body request: Request.Preview,
+        @Header(USwapApiClient.HEADER_SESSION_ID) sessionId: String? = null,
     ): Response.Route
 
-    // /v3/commit — the only call with side effects: creates the order for a previewed route and
-    // returns its tracking `uuid`, plus the `execution` (deposit address) for transfer providers.
-    // Idempotent on the token: resending it replays the first answer. A non-2xx carries a `status`
-    // discriminator (see [CommitException]).
+    // /v3/commit — creates the order for a previewed route and returns its tracking `uuid`,
+    // plus `execution` (deposit address + exact amount) for transfer providers.
+    // Idempotent on `previewToken`.
     @POST("commit")
     suspend fun commit(
         @Body request: Request.Commit,
+        @Header(USwapApiClient.HEADER_SESSION_ID) sessionId: String? = null,
     ): Response.Commit
 
-    // /v3/signed — reports the inbound tx hash of a committed swap whose transfer the app built
-    // itself. The same hash again is a no-op; a different one replaces it while nothing is
-    // observed yet.
+    // /v3/signed — reports the inbound tx hash for a committed swap.
     @POST("signed")
     suspend fun signed(
         @Body request: Request.Signed,
+        @Header(USwapApiClient.HEADER_SESSION_ID) sessionId: String? = null,
     ): Response.Signed
 
-    // /v3/track — our recorded swaps, tracked by the route's uuid ALONE (the server resolves the
-    // provider and every swap detail from the record; any other field in the body is a 400).
-    // Before the deposit is observed the answer is the record's own state (`not_started` or
-    // `signed`) with empty legs.
+    // /v3/track — strict schema: ONLY `{ uuid, inboundTxHash? }`; any other field returns 400.
     @POST("track")
     suspend fun track(
         @Body request: Request.Track,
+        @Header(USwapApiClient.HEADER_SESSION_ID) sessionId: String? = null,
     ): Response.Track
-
-    // /v3/track/evm — stateless on-chain reader for native EVM swaps (1inch/Uniswap/Pancake)
-    // that were not created through /v3/commit, so there is no record to look up by uuid.
-    @POST("track/evm")
-    suspend fun trackEvm(
-        @Body request: Request.Track,
-    ): Response.Track
-
-    // /v3/track/thorchain — stateless on-chain reader for native THORChain/Mayachain swaps.
-    @POST("track/thorchain")
-    suspend fun trackThorchain(
-        @Body request: Request.Track,
-    ): Response.Track
-
-    @GET("check-addresses")
-    suspend fun checkAddresses(
-        @Query("addresses") addresses: String,
-    ): Response.CheckAddresses
 
     object Request {
-        // /v3/rate request — compare routes; narrow the fan-out to a single provider.
+        // /v3/rate request — compare routes across providers.
         // Exactly one of sellAmount / buyAmount must be set — neither or both is a 400.
-        // buyAmount asks the route to price backwards from an exact output.
         data class Rate(
             val sellAsset: String,
             val buyAsset: String,
             val sellAmount: String? = null,
             val slippage: BigDecimal,
-            val providers: Set<String>,
+            val providers: Set<String>? = null,
             val chainId: String? = null,
             val buyAmount: String? = null,
+            val guaranteedOnly: Boolean? = null,
+            val privacy: List<String>? = null,
+            val streamingInterval: Int? = null,
+            val streamingQuantity: Int? = null,
         )
 
-        // /v3/preview request — the route to show on the confirmation screen, for the single
-        // provider. `sourceAddress` is the build signal: supply it and the server returns a
-        // ready-to-sign tx; omit it and we build the tx ourselves (UTXO/Zcash/Monero/Zano/Stellar).
-        // Same one-of contract for sellAmount / buyAmount as on Rate.
+        // /v3/preview request — confirmation route for one provider.
         data class Preview(
             val sellAsset: String,
             val buyAsset: String,
@@ -1509,26 +1929,31 @@ interface UnstoppableAPI {
             val sourceAddress: String? = null,
             val chainId: String? = null,
             val buyAmount: String? = null,
-            // The user's fee setting, so the returned transaction and the route's inbound fee line
-            // are priced as the transfer will be sent. Omitted, the server prices the tx itself.
             val networkFee: NetworkFee? = null,
+            val guaranteedOnly: Boolean? = null,
+            val streamingInterval: Int? = null,
+            val streamingQuantity: Int? = null,
+            val generateQR: Boolean? = null,
+            val destinationMemo: String? = null,
         )
 
-        // One object discriminated by `kind`; it must match the sell asset's chain (a mismatch is
-        // a 400), so [NetworkFee.of] only builds it for the chains the server names.
+        // One object discriminated by `kind`; must match the sell asset's chain.
         data class NetworkFee(
-            val kind: String,            // legacy | eip1559 | utxo
-            val gasPrice: String? = null,            // legacy: wei
-            val maxFeePerGas: String? = null,        // eip1559: wei
-            val maxPriorityFeePerGas: String? = null,// eip1559: wei
-            val feeRate: Int? = null,                // utxo: sat/vB
+            val kind: String,                         // legacy | eip1559 | utxo | solana
+            val gasPrice: String? = null,             // legacy: wei
+            val maxFeePerGas: String? = null,         // eip1559: wei
+            val maxPriorityFeePerGas: String? = null, // eip1559: wei
+            val feeRate: Int? = null,                 // utxo: sat/vB
+            val computeUnitPrice: Int? = null,        // solana: micro-lamports/CU
         ) {
             companion object {
                 private val utxoFeeRateChains = setOf(
                     BlockchainType.Bitcoin,
                     BlockchainType.Litecoin,
                     BlockchainType.BitcoinCash,
+                    BlockchainType.Dogecoin,
                     BlockchainType.Dash,
+                    BlockchainType.Zcash,
                 )
 
                 fun of(tokenIn: Token, settings: SendTransactionSettings?): NetworkFee? =
@@ -1555,13 +1980,18 @@ interface UnstoppableAPI {
                             null
                         }
 
+                        is SwapNetworkFee.Solana -> if (tokenIn.blockchainType == BlockchainType.Solana) {
+                            NetworkFee(kind = "solana", computeUnitPrice = fee.computeUnitPrice)
+                        } else {
+                            null
+                        }
+
                         null -> null
                     }
             }
         }
 
-        // /v3/commit request. `inboundTxHash` only when the preview's transaction was signed
-        // before committing; otherwise the hash is reported through /v3/signed.
+        // /v3/commit request. `inboundTxHash` optional when preview's tx was signed beforehand.
         data class Commit(
             val previewToken: String,
             val inboundTxHash: String? = null,
@@ -1572,25 +2002,11 @@ interface UnstoppableAPI {
             val inboundTxHash: String,
         )
 
+        // Strict /v3/track schema: ONLY `uuid` and optional `inboundTxHash` (max 255 chars).
+        // Any additional key returns HTTP 400 on api.thorchain.org/v3.
         data class Track(
-            // Recorded swaps (/v3/track): the route's uuid resolves provider + all details, and
-            // must be the only field sent.
-            val uuid: String? = null,
-            // Stateless readers (/v3/track/evm, /v3/track/thorchain) carry full context.
+            val uuid: String,
             val inboundTxHash: String? = null,
-            val provider: String? = null,
-            val hash: String? = null,
-            val chainId: String? = null,
-            val fromAsset: String? = null,
-            val fromAddress: String? = null,
-            val fromAmount: String? = null,
-            val toAsset: String? = null,
-            val toAddress: String? = null,
-            val toAmount: String? = null,
-            val depositAddress: String? = null,
-            // Debug-only: forces the stateless readers to return an action_required swap. Null in
-            // release builds, and never sent to /v3/track, whose body is the uuid alone.
-            val testActionRequired: Boolean? = null,
         )
     }
 
@@ -1598,26 +2014,19 @@ interface UnstoppableAPI {
         data class Provider(
             val provider: String,
             val name: String? = null,
+            val count: Int? = null,
+            val quotes: Boolean = true,
             val supportedChainIds: List<String> = emptyList(),
+            val executionType: String? = null,
+            val splitSwaps: Boolean = false,
+            val exactOutput: Boolean = false,
             val amlPolicy: String? = null,
             val amlPolicyDescription: String? = null,
             val contacts: Contacts? = null,
-            // Whole-provider kill switch.
             val suspended: Boolean = false,
-            // How this provider's routes execute: signed_transaction | transfer | …
-            // Read by the private send stack, which only accepts plain-transfer providers.
-            val executionType: String? = null,
-            // Marks a provider routing through a confidential rail; such providers are never
-            // offered on the ordinary swap screen. The live server sends a string level
-            // ("none", "basic"); the originally documented shape was an object
-            // ({"confidential": true}). Modeled as a JsonElement and interpreted in
-            // [isConfidential] so either wire form works and neither can break the shared
-            // /providers parse (this DTO also serves the suspensions sync).
             val privacy: JsonElement? = null,
-            // Scoped restrictions — asset, chain or directed pair. See SwapSuspension. Nullable
-            // because the field is absent for the many providers that carry no rules, and Gson
-            // fills absent fields with null rather than the declared default.
             val suspensions: List<SwapSuspension>? = null,
+            val accuracy: Route.Accuracy? = null,
         ) {
             data class Contacts(
                 val email: String? = null,
@@ -1634,8 +2043,8 @@ interface UnstoppableAPI {
                     return when {
                         privacy.isJsonPrimitive ->
                             privacy.asJsonPrimitive.isString &&
-                                    privacy.asString.isNotEmpty() &&
-                                    privacy.asString != "none"
+                                privacy.asString.isNotEmpty() &&
+                                privacy.asString != "none"
 
                         privacy.isJsonObject ->
                             privacy.asJsonObject.get("confidential")
@@ -1662,26 +2071,15 @@ interface UnstoppableAPI {
             val ticker: String? = null,
         )
 
-        // /v3/rate response — a list of routes to compare. Each route carries economics
-        // only (no execution, no uuid — those appear after previewing and committing).
-        // A provider that declined to route lands in providerErrors instead of routes.
+        // /v3/rate response (200 with routes, or 404 with providerErrors).
         data class Rate(
-            // Absent entirely (not just empty) when every provider refuses — the response
-            // then carries only providerErrors. Nullable so Gson's missing-field null is an
-            // honest type instead of a latent NPE.
             val routes: List<Route>? = null,
             val providerErrors: List<ProviderError>? = null,
         )
 
-        // A per-provider refusal. A failed /v3/rate answers 200 with { routes, providerErrors };
-        // a failed /v3/preview, and a `provider_error` /v3/commit, answer a non-2xx with this same
-        // field set as the body itself ({ error, provider, errorCode?, minimumAmount?,
-        // maximumAmount? }). Tracking / diagnostics only — never shown in the UI verbatim.
         data class ProviderError(
             val provider: String? = null,
             val providerId: String? = null,
-            // The documented key is "error" on both surfaces; "message" is what some
-            // providers actually send, so both are accepted.
             val message: String? = null,
             val error: String? = null,
             val errorCode: String? = null,
@@ -1695,101 +2093,164 @@ interface UnstoppableAPI {
                 get() = message ?: error
         }
 
-        // A single route. From /rate it is economics-only; from /preview it additionally carries
-        // a `previewToken` and, except for transfer providers, the `execution` block; the `uuid`
-        // tracking handle arrives from /commit.
+        // Route-level ZEC address rules returned on /v3/rate, /v3/preview, and 400 rule refusals.
+        data class AddressRules(
+            val destination: AddressRule? = null,
+            val refund: AddressRule? = null,
+            val source: AddressRule? = null,
+        )
+
+        data class AddressRule(
+            val unified: UnifiedRule? = null,
+            val transparent: Boolean? = null,
+            val tex: Boolean? = null,
+            val sameAsRefund: Boolean? = null,
+        ) {
+            val allowsUnified: Boolean
+                get() = unified != null
+        }
+
+        data class UnifiedRule(
+            val receivers: List<String>? = null,
+            val requiresOneOf: List<String>? = null,
+        )
+
+        data class AddressRulesError(
+            val message: String? = null,
+            val field: String? = null,
+            val addressRules: AddressRules? = null,
+        )
+
+        // A single route from /v3/rate or /v3/preview.
         data class Route(
             val sellAsset: String?,
             val buyAsset: String?,
             val expectedBuyAmount: BigDecimal?,
-            // The ENFORCED floor the route can deliver (an explicit `null` when the amount is only
-            // an estimate — floating-rate P2P, re-priced at deposit). null ⇒ no guarantee: the
-            // confirm page must not render a "Guaranteed" row.
             val minBuyAmount: BigDecimal?,
             val estimatedTime: EstimatedTime?,
-            // EVM ERC20 spender to approve before swapping (1inch/Barter/Circle). On a rate
-            // route it is top-level; on a previewed route it rides execution.approval.spender.
             val approvalSpender: String?,
-            // How to send funds. Present on a preview for signed_transaction / thorchain_deposit
-            // providers; for transfer providers it arrives only with the commit.
             val execution: Execution?,
-            // Tracking handle (swap_records.uuid). Absent on a preview, filled in by [merging].
             val uuid: String?,
-            // The provider(s) that produced this route. On a /v3/rate fan-out each route
-            // carries exactly one — how a multi-provider request (the Stellar card's
-            // waterfall) knows which provider to preview with.
             val providers: List<String>? = null,
-            // In exact-output mode this is the answer: the amount to deposit, carrying the
-            // slippage buffer over meta.near.minSellAmount.
             val sellAmount: BigDecimal? = null,
+            val expectedSellAmount: BigDecimal? = null,
+            val fees: List<Fee>? = null,
+            val amlPolicy: String? = null,
+            val accuracy: Accuracy? = null,
+            val addressRules: AddressRules? = null,
+            val rate: RateInfo? = null,
             val meta: Meta? = null,
-            // Opaque handle of a previewed route, passed to /v3/commit. Valid for about ten
-            // minutes, less when `expiresAt` comes first. Null on a rate route and once consumed.
             val previewToken: String? = null,
-            // Transfer providers only, on a preview without `execution`: a ready-to-receive account
-            // on the sell chain to build the fee estimate against. Never a destination to send to.
             val stubDepositAddress: String? = null,
             // Millisecond epoch after which the route (and its preview token) is no longer honoured.
             val expiresAt: Long? = null,
         ) {
-            // should be getter, otherwise it will be null when restored from json
             val expectedBuyAmountOrZero: BigDecimal
                 get() = expectedBuyAmount ?: BigDecimal.ZERO
 
             val providerId: String?
                 get() = providers?.firstOrNull()
 
-            // The ERC20 spender used to compute allowance, wherever it lives on the route.
             val approvalSpenderOrExecution: String?
                 get() = approvalSpender ?: execution?.approvalSpender
 
-            // The previewed route completed by its commit: the order's uuid, and for transfer
-            // providers the execution (deposit address) and the committed amounts, which may differ
-            // from the preview. The token and the stub are dropped: the token is consumed and the
-            // stub must never be mistaken for the deposit address once the execution carries it.
             fun merging(commit: Commit): Route = copy(
                 expectedBuyAmount = commit.expectedBuyAmount ?: expectedBuyAmount,
                 minBuyAmount = commit.minBuyAmount ?: minBuyAmount,
                 execution = commit.execution ?: execution,
                 uuid = commit.uuid,
                 sellAmount = commit.sellAmount ?: sellAmount,
+                expectedSellAmount = commit.expectedSellAmount ?: expectedSellAmount,
+                meta = commit.meta ?: meta,
                 previewToken = null,
                 stubDepositAddress = null,
                 expiresAt = commit.expiresAt ?: expiresAt,
             )
 
             data class EstimatedTime(
-                val total: Long
+                val total: Long,
+                val inbound: Long? = null,
+                val swap: Long? = null,
+                val outbound: Long? = null,
             )
 
-            // Exact-output metadata. minSellAmount is the floor below which the deposit is
-            // refunded whole and no swap happens.
+            data class Fee(
+                val type: String? = null,
+                val protocol: String? = null,
+                val chain: String? = null,
+                val asset: String? = null,
+                val amount: String? = null,
+            )
+
+            data class Accuracy(
+                val matched: Int? = null,
+                val total: Int? = null,
+                val avgDeviation: Double? = null,
+            )
+
+            data class RateInfo(
+                val id: String? = null,
+                val floating: Boolean? = null,
+            )
+
             data class Meta(
                 val near: Near? = null,
+                val thorchain: Thorchain? = null,
+                val houdini: Houdini? = null,
+                val pancakeswap: PancakeSwap? = null,
             ) {
                 data class Near(
                     val minSellAmount: BigDecimal? = null,
                     val exactOutput: Boolean? = null,
                 )
+
+                data class Thorchain(
+                    val slippageBps: Int? = null,
+                    val totalBps: Int? = null,
+                    val memoless: Memoless? = null,
+                ) {
+                    data class Memoless(
+                        val reference: String? = null,
+                        val registrationHash: String? = null,
+                    )
+                }
+
+                data class Houdini(
+                    val swapName: String? = null,
+                    val min: BigDecimal? = null,
+                    val max: BigDecimal? = null,
+                    val requiresRefundAddress: Boolean? = null,
+                    val houdiniId: String? = null,
+                    val orderUrl: String? = null,
+                    val depositXAddress: String? = null,
+                )
+
+                data class PancakeSwap(
+                    val venues: List<String>? = null,
+                )
             }
 
             val minSellAmount: BigDecimal?
                 get() = meta?.near?.minSellAmount
+
+            // What ranks exact-output routes against each other: `sellAmount` is the most a
+            // venue may take, and a buffered ceiling would lose to a fixed price that costs more.
+            // The ceiling stands in only for a route that states no usable expectation.
+            val exactOutputCost: BigDecimal?
+                get() = expectedSellAmount?.takeIf { it > BigDecimal.ZERO } ?: sellAmount
         }
 
-        // /v3/commit 200 body. Transfer providers: the committed order is a fresh quote, so the
-        // amounts may differ from the preview, and `execution` carries the deposit address that
-        // did not exist at preview. Signed / thorchain routes: `execution` is absent — the
-        // preview's transaction is the one to sign.
+        // /v3/commit 200 body.
         data class Commit(
             val status: String,
             val uuid: String?,
             val sellAmount: BigDecimal? = null,
+            val expectedSellAmount: BigDecimal? = null,
             val expectedBuyAmount: BigDecimal? = null,
             val minBuyAmount: BigDecimal? = null,
             val expiresAt: Long? = null,
-            // true when this token was committed before (a retry replayed the first answer)
             val replayed: Boolean = false,
+            val meta: Route.Meta? = null,
             val execution: Execution? = null,
         )
 
@@ -1799,8 +2260,7 @@ interface UnstoppableAPI {
             val hash: String? = null,
         )
 
-        // `execution` discriminated union — switch on `method`. Modeled as one flat
-        // class (Gson-friendly) with accessors that read only the fields the method uses.
+        // `execution` discriminated union — switch on `method`.
         data class Execution(
             val method: String,        // signed_transaction | transfer | thorchain_deposit
             val chain: String?,
@@ -1818,10 +2278,11 @@ interface UnstoppableAPI {
             val inboundAddress: String?,
             val memo: String?,
             val delivery: Delivery?,
+            // epoch-SECONDS string on thorchain_deposit
+            val expiry: String? = null,
+            // optional QR payload on transfer when generateQR = true
+            val qr: QrCode? = null,
         ) {
-            // The single tx a client signs, if any: signed_transaction's first, or the
-            // optional unsignedTx on transfer / thorchain delivery (sent only when we
-            // supplied a sourceAddress).
             val primarySignable: SignableTx?
                 get() = when (method) {
                     "signed_transaction" -> transactions?.firstOrNull()
@@ -1830,36 +2291,18 @@ interface UnstoppableAPI {
                     else -> null
                 }
 
-            // The deposit address for the address-transfer methods. signed_transaction is
-            // tx-only and has none.
             fun resolvedDepositAddress(): String? = when (method) {
                 "transfer" -> depositAddress
-                // Absent (or empty) for a settlement-native sell: a MsgDeposit has no vault.
                 ThorChainDepositRoute.METHOD -> inboundAddress?.takeIf { it.isNotBlank() }
                 else -> null
             }
 
-            // The binding memo for an address transfer — the order identifier the provider
-            // uses to credit the deposit, which we must echo back or the funds are lost.
-            // Every chain we build a transfer for here (Stellar/Zcash/Monero/Zano/UTXO) puts
-            // it in the memo field, whether the server typed it `text` (RUNE/GAIA/TON/NEAR)
-            // or `destination_tag` (a numeric tag, e.g. a Stellar memo-id), so accept both.
-            // XRP is the one chain where a tag is NOT a memo — it reads the same attachment
-            // through [resolvedDestinationTag] instead, and never through this.
             fun resolvedMemo(): String? = when (method) {
                 ThorChainDepositRoute.METHOD -> memo
                 "transfer" -> attachment?.value
                 else -> null
             }
 
-            /**
-             * The binding identifier for an XRP transfer, as the Payment's DestinationTag.
-             *
-             * Only a numeric `destination_tag` fits that field: a `text` attachment would have
-             * to ride an XRPL memo, which providers do not read, so it fails the route instead
-             * of being silently dropped — an unmatched deposit is typically unrecoverable.
-             * No attachment at all is a route the provider credits by deposit address alone.
-             */
             fun resolvedDestinationTag(): Long? {
                 if (method != "transfer") return null
                 val attachment = attachment ?: return null
@@ -1880,9 +2323,12 @@ interface UnstoppableAPI {
                 }
         }
 
-        // A signable transaction the server built. `kind` tags the shape; each per-chain
-        // builder reads the matching field (evm: to/value/data/gas; solana: message;
-        // stellar: xdr; utxo: psbt; tron/ton/cosmos/ripple/near: tx).
+        data class QrCode(
+            val str: String? = null,
+            val dataURL: String? = null,
+        )
+
+        // A signable transaction the server built. Switch decoding on `kind`, never `chain`.
         data class SignableTx(
             val kind: String,
             // evm
@@ -1892,6 +2338,8 @@ interface UnstoppableAPI {
             val data: String?,
             val gas: String?,
             val gasPrice: String?,
+            val maxFeePerGas: String? = null,
+            val maxPriorityFeePerGas: String? = null,
             // base64 forms
             val psbt: String?,
             val message: String?,
@@ -1906,13 +2354,11 @@ interface UnstoppableAPI {
             val amount: String?,
         )
 
-        // transfer.attachment — an order identifier the provider uses to credit the deposit.
         data class Attachment(
             val type: String,   // destination_tag | text
             val value: String,
         )
 
-        // thorchain_deposit.delivery — chain-specific memo binding.
         data class Delivery(
             val kind: String,   // evm_contract_call | utxo_op_return | cosmos_memo
             val router: String?,
@@ -1921,20 +2367,8 @@ interface UnstoppableAPI {
             val unsignedTx: SignableTx?,
         )
 
-        data class CheckAddresses(
-            val passedAmlCheck: Boolean?,
-            val results: List<AddressResult>,
-        ) {
-            data class AddressResult(
-                val address: String,
-                val passed: Boolean,
-                val completed: Boolean,
-                val error: String? = null,
-            )
-        }
-
         data class Track(
-            val status: String, // not_started, signed, pending, swapping, completed, refunded, unknown, failed, expired, action_required
+            val status: String, // committing, not_started, signed, pending, swapping, completed, refunded, unknown, failed, expired, action_required
             val type: String?,
             val hash: String?,
             val chainId: String?,
@@ -1944,7 +2378,6 @@ interface UnstoppableAPI {
             val toAsset: String?,
             val toAmount: String?,
             val toAddress: String?,
-            // Empty before the deposit is observed.
             val legs: List<Leg>?,
             val meta: Meta? = null,
         ) {
@@ -1959,82 +2392,108 @@ interface UnstoppableAPI {
                 val toAsset: String?,
                 val toAmount: String?,
                 val toAddress: String?,
-            )
+                val meta: LegMeta? = null,
+            ) {
+                data class LegMeta(
+                    val refund: Boolean? = null,
+                    val pauseReason: String? = null,
+                )
+            }
 
             data class Meta(
-                val provider: String?,
-                val pauseReason: String?, // "overdue_with_funds" | "aml" | "frozen"
+                val provider: String? = null,
+                val sellAmountUsd: BigDecimal? = null,
+                // "overdue_with_funds" | "aml" | "frozen" | "kyc_required" | "provider_error" | "manual_review"
+                val pauseReason: String? = null,
             )
         }
     }
 
     /**
+     * A `/v3/preview` refused for an address the route does not take: `400 { message, field,
+     * addressRules? }`. [addressRules] are the rules the server checked against, when supplied,
+     * so the caller can preview again with the addresses they point to.
+     */
+    class PreviewAddressException(
+        override val message: String,
+        val field: String,
+        val addressRules: Response.AddressRules?,
+        cause: Throwable,
+    ) : Exception(message, cause)
+
+    /**
      * A failed /v3/commit. [status] is the server's discriminator when the body carried one:
-     * `in_progress` (the same token is being committed right now), `refresh_required` (token
-     * expired or invalid, provider suspended), `rate_changed` (the order drifted against the user
-     * beyond the request's slippage; the record is failed) or `provider_error` (the provider
-     * refused; [providerError] carries the same fields a /v3/rate providerError does). Null for a
-     * transport failure, a 2xx that was not `ok`, or an unrecognisable body.
+     * `in_progress`, `refresh_required`, `rate_changed`, or `provider_error`.
      */
     class CommitException(
         val httpStatus: Int?,
         val status: String?,
         val reason: String?,
         val providerError: Response.ProviderError?,
+        val errorCode: String? = providerError?.errorCode,
+        val requestId: String? = null,
         cause: Throwable? = null,
     ) : Exception(reason ?: status ?: cause?.message, cause) {
+        val isAddressBlacklisted: Boolean
+            get() = errorCode == "addressBlacklisted" || providerError?.errorCode == "addressBlacklisted"
+
         companion object {
             private val gson = Gson()
 
-            /**
-             * Turns whatever [UnstoppableAPI.commit] threw into a [CommitException]: the non-2xx
-             * body is `{ status, reason | error | message, provider?, errorCode?, ... }`, and an
-             * unusable body falls back to the HTTP status alone. A [CommitException] passes through.
-             */
             fun from(error: Throwable): CommitException {
                 if (error is CommitException) return error
 
                 if (error !is HttpException) {
-                    return CommitException(null, null, null, null, error)
+                    return CommitException(null, null, null, null, cause = error)
                 }
 
+                val reqId = USwapApiClient.requestId(error)
                 val body = try {
                     error.response()?.errorBody()?.string()
-                } catch (e: Throwable) {
+                } catch (_: Throwable) {
                     null
                 }
 
                 val json = try {
                     body?.let { JsonParser.parseString(it) }?.takeIf { it.isJsonObject }?.asJsonObject
-                } catch (e: Throwable) {
+                } catch (_: Throwable) {
                     null
                 }
 
                 val status = json?.get("status")?.takeIf { it.isJsonPrimitive }?.asString
+                val errorCode = json?.get("errorCode")?.takeIf { it.isJsonPrimitive }?.asString
                 val reason = listOf("reason", "error", "message")
                     .firstNotNullOfOrNull { key -> json?.get(key)?.takeIf { it.isJsonPrimitive }?.asString }
 
-                // `provider_error` carries the provider refusal as the body itself.
-                val providerError = if (status == "provider_error" && json != null) {
+                val providerError = if ((status == "provider_error" || errorCode != null) && json != null) {
                     try {
                         gson.fromJson(json, Response.ProviderError::class.java)
-                    } catch (e: Throwable) {
+                    } catch (_: Throwable) {
                         null
                     }
                 } else {
                     null
                 }
 
-                return CommitException(error.code(), status, reason, providerError, error)
+                return CommitException(
+                    httpStatus = error.code(),
+                    status = status,
+                    reason = reason,
+                    providerError = providerError,
+                    errorCode = errorCode ?: providerError?.errorCode,
+                    requestId = reqId,
+                    cause = error,
+                )
             }
         }
     }
 }
 
 /** The commit outcome as the confirmation screens present it, from the server's discriminator. */
-fun UnstoppableAPI.CommitException.toSwapCommitFailure(): SwapCommitFailure = when (status) {
-    "rate_changed" -> SwapCommitFailure.RateChanged
-    "refresh_required" -> SwapCommitFailure.RefreshRequired
+fun UnstoppableAPI.CommitException.toSwapCommitFailure(): SwapCommitFailure = when {
+    isAddressBlacklisted -> SwapCommitFailure.AddressBlacklisted
+    status == "rate_changed" -> SwapCommitFailure.RateChanged
+    status == "refresh_required" -> SwapCommitFailure.RefreshRequired
     else -> SwapCommitFailure.Failed
 }
 
@@ -2048,9 +2507,8 @@ private val Token.needsServerBuiltTx: Boolean
     )
 
 // Whether a provider's route for [token] is a server-built tx we sign (so /v3/preview gets the
-// source address). Per chain by default; the Stellar DEX card is server-built on a chain that
-// otherwise builds its own deposit transfers.
+// source address). Per chain by default; STELLAR_DEX is server-built on Stellar.
 private fun UProvider.consumesServerBuiltTx(token: Token): Boolean = when (this) {
-    UProvider.Stellar -> true
+    UProvider.StellarDex -> true
     else -> token.needsServerBuiltTx
 }

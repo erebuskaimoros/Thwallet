@@ -199,6 +199,7 @@ fun SwapScreen(
 
     val forResult = navigation.slideFromRightForResult<SwapConfirmPage.Result>({ SwapConfirmPage(parentScreenContentKey) }) {
         if (it.success) {
+            viewModel.onSwapCompleted()
             if (closeAfterSwap) {
                 navigation.removeLastOrNull()
             } else {

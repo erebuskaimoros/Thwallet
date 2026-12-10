@@ -5,22 +5,24 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /**
- * Pins which providers take a unified ZEC refund. The flag is app data (the server publishes
- * nothing about accepted ZEC address types), so the table is the policy: a provider added with
- * the flag set by mistake would have its ZEC orders refused at commit, and one missing it would
- * refund to the transparent pool.
+ * Pins the fallback ZEC unified-refund policy when route-level `addressRules` is absent.
+ * Only Maya and NEAR take a unified ZEC refund by default; THORChain and Houdini Private
+ * require a transparent ZEC refund address.
  */
 class UProviderZcashRefundTest {
 
     @Test
-    fun `only Maya and NEAR take a unified ZEC refund`() {
+    fun `only Maya and NEAR take a unified ZEC refund by default`() {
         val flagged = UProvider.entries.filter { it.acceptsUnifiedZcashRefund }
 
         assertEquals(listOf(UProvider.Near, UProvider.Maya), flagged)
     }
 
     @Test
-    fun `the confidential NEAR rail refunds to the transparent address`() {
-        assertFalse(UProvider.NearConfidential.acceptsUnifiedZcashRefund)
+    fun `thorchain and houdini private refund to the transparent address`() {
+        assertEquals("THORCHAIN", UProvider.ThorChain.id)
+        assertEquals("THORChain", UProvider.ThorChain.title)
+        assertFalse(UProvider.ThorChain.acceptsUnifiedZcashRefund)
+        assertFalse(UProvider.HoudiniPrivate.acceptsUnifiedZcashRefund)
     }
 }

@@ -25,9 +25,13 @@ capability and record temporary divergence explicitly.
 
 ## Current product policy
 
-The direct THORChain provider sends neither `affiliate` nor `affiliate_bps` in
-quote requests. THORChain therefore returns a swap memo without a wallet
-affiliate fee. Network and protocol costs remain.
+The direct THORChain provider (`ThorChainProvider`) sends neither `affiliate`
+nor `affiliate_bps` in quote requests, so THORChain returns a swap memo without
+a wallet affiliate fee (`ThorChainAffiliatePolicyTest` guards this invariant).
+Active THORChain swaps now route through THORChain's official Swap API v3
+(`https://api.thorchain.org/v3`, `u_THORCHAIN`), while `ThorChainProvider` and
+its zero-affiliate test remain intact in `walletkit-chain-thorchain`. Network
+and protocol costs remain on all swaps.
 
 This checkout includes upstream's native THORChain and Maya wallet support:
 RUNE and CACAO address derivation, balance synchronization, send/receive,
@@ -155,6 +159,204 @@ establish reproducible builds; and obtain an independent security review of
 derivation, parsing, consensus validation, transaction construction, signing,
 and broadcasting.
 
+## THORChain Swap API v3 migration
+
+On 2026-12-10 both Android (`Wallet`) and iOS (`Wallet-iOS`) migrated their
+swap aggregator backend from Unstoppable's `swap-api.unstoppable.money/v3` to
+THORChain's Swap API v3 (`https://api.thorchain.org/v3`,
+`thorchain/client/aggregator!4`) and switched active THORChain swaps onto the
+same v3 pipeline.
+
+- **All 13 active swap providers route through TC Aggregator v3.** Active
+  THORChain swaps now route through `https://api.thorchain.org/v3`
+  (`u_THORCHAIN` in `MultiSwapProviderRegistry` on Android; `THORCHAIN` via
+  `thorChainUSwapEntry` on iOS), alongside `MAYACHAIN`, `NEAR`, `LIFI`,
+  `CIRCLE`, `JUPITER`, `ONEINCH`, `BARTER`, `UNISWAP`, `PANCAKESWAP_API`,
+  `STELLAR_DEX` (replacing `STELLARBROKER`/`SOROSWAP`/`AQUARIUS`), `AXELAR_ITS`,
+  and `HOUDINI_PRIVATE`. `THORCHAIN` now participates in batched `POST /v3/rate`
+  requests with the other eligible providers. `THORCHAIN_MEMOLESS` is omitted
+  for now while transfer `execution.amount` is defensively enforced and
+  persisted on commit. Removed Unstoppable providers remain in retired history
+  metadata so existing `SwapRecord` rows render without querying them, and
+  `PrivateSend` disables cleanly without `NEAR_CONFIDENTIAL` until an
+  exact-output `privacy: "basic"` provider exists. On iOS,
+  `MultiSwapProviderManager.effectiveProviderIds(records:)` now follows
+  `/v3/providers` consistently for all 13 providers (filtering `suspended: true`
+  with no offline force-injection).
+- **Hardened `thorchain_deposit`, sell-chain gating, and ZEC guards.** Both
+  platforms enforce `thorchain_deposit` execution on `THORCHAIN`/`MAYACHAIN`
+  (refusing missing or downgraded execution types), validate swap memo syntax
+  and destination matching (including ZIP-320 single-case `tex1`/`TEX1`), handle
+  settlement `cosmos_memo` send-vs-deposit paths (`MsgSend` vs `MsgDeposit`),
+  and enforce EVM `depositWithExpiry` calldata validation on iOS
+  (`USwapEvmFinalQuoteBuilder.validateThorChainDeposit`, selector `0x44bc937b`,
+  vault/asset/exact amount/memo bounds & equality; Android validates and builds
+  `evm_contract_call`). An explicit sell-chain allowlist
+  (`MultiSwapProviderRegistry.supportsThorChainDepositSource` on Android;
+  `SwapProviderResolver.supportsThorChainDeposit` on iOS) excludes unsupported
+  sell chains so confirmation never crashes: ZEC sells are excluded on
+  `THORCHAIN` on both platforms (neither Zcash adapter builds transparent
+  `OP_RETURN`; iOS keeps ZEC sells on `MAYACHAIN` via `shieldedMemoAddress`),
+  while ZEC and XRP remain supported on the buy side. Both platforms pin
+  `acceptsUnifiedZcashRefund = false` and enforce transparent/TEX ZEC
+  destinations for `THORCHAIN` even when `/v3/rate` or `/v3/preview` omits
+  `addressRules` (`ZcashSellAddresses.effectiveDestinationRule` +
+  `SwapProviderInfoManager.zcashTransparentRecipientOnly` on Android;
+  `effectiveZcashDestinationRule` + `validateZcashDestination` on iOS).
+- **Legacy native THORChain continuity and zero-affiliate guard intact.**
+  Android removed `ThorchainChainPlugin.swapProviders()` to prevent duplicate
+  THORChain UI entries and registered legacy `"thorchain"` in
+  `retiredProviders`; iOS routes legacy `"THORCHAIN"` rows with
+  `providerSwapId == nil` through `USwapTracker.usesLegacyThorNodeTracker`.
+  Pre-migration native THORChain swaps continue tracking directly via
+  `ThorNodeSwapTracker` (`GET /thorchain/tx/status/{hash}`, stripping `0x`/`0X`,
+  preserving Solana base58 case, dividing `Coin.amount` strictly by `1e8`,
+  separating `REFUND:` outbounds from user payouts, and never persisting
+  `BLANK_TX_ID`), while new aggregator THORChain swaps track via
+  `POST /v3/track { uuid, inboundTxHash? }`. `ThorChainProvider` /
+  `BaseThorChainProvider` (Android) and `ThorChainMultiSwapProvider` /
+  `BaseThorChainMultiSwapProvider` (iOS) remain intact with `affiliate = null`
+  and `affiliateBps = null`, and `ThorChainAffiliatePolicyTest(s)` remain green.
+- **Untracked API key provisioning.** Hardcoded upstream keys are removed; git
+  defaults to `""`. Android reads `THORCHAIN_AGGREGATOR_API_KEY` (fallback
+  `USWAP_API_KEY`) and optional `THORCHAIN_AGGREGATOR_BASE_URL` from untracked
+  `local.properties`, Gradle properties, or environment variables. iOS reads
+  `USWAP_API_KEY` from local untracked `Config.xcconfig`. Keys are provisioned
+  via the THORChain developer Discord.
+- **Protocol, safety, and rate-limit compliance.** Both platforms use a shared
+  API client, batch `POST /v3/rate` across eligible providers, remove the 20s
+  quote-screen `/v3/rate` timer (keeping confirmation `/v3/preview` refresh),
+  propagate `X-Session-Id` across `rate -> preview -> commit -> signed -> track`,
+  handle `429 Retry-After` and `502`/`503`/`504` backoff, and retry `/v3/commit`
+  idempotently with the same `previewToken` on `409 in_progress` and transient
+  failures. Removed `GET /v3/check-addresses` is replaced by `403
+  addressBlacklisted` handling; `POST /v3/track` sends strictly
+  `{ uuid, inboundTxHash? }` on a 60s poll with `committing` and
+  `action_required` polling plus all six `PauseReason` values; and Zcash swaps
+  enforce route-level `addressRules` (`400` retry + `/v3/preview` validation).
+
+## December 2026 upstream 0.54.0 and kit mining
+
+High-value bugfixes, security hardening, and swap hygiene from upstream
+`0.54.0` (`develop`) and upstream kit branches were mined onto `upstream-sync`
+across both apps and all six forked kit repositories without bumping currently
+pinned kit revisions yet.
+
+- **Apps (`Wallet` & `Wallet-iOS`):**
+  - *Deep-link security hardening:* reject negative and `> uint256` (`> 78`-digit)
+    amounts in `AddressUri` plus fiat arithmetic overflow/NaN guards
+    (`FiatService` / `BaseFiatService`); block `../` path traversal in
+    market/coin deep links (`MarketDeepLinks` / `CoinDeepLinkMatcher` +
+    `WidgetCoinEventHandler`); guard opaque URIs (e.g. `tc:x`) via
+    `uri.isHierarchical` on Android (with iOS regression coverage).
+  - *Android safety, privacy, and crash/race fixes:* uncertain-broadcast,
+    swap-lock, double-tap, and max-send adjustment guards (`SendNodeFailover`,
+    `DepositMaybeSentException`/`maybeSent`, `shownOnScreen`, `maySend()`,
+    `!adjusting`); Zcash multi-tx transfer safety & server failover
+    (`ZcashSendFlow`, `ZcashSendServers`, `ZcashNodeError`,
+    `ZcashSubmitException`) and Monero daemon error classification
+    (`MoneroNodeError`); launch privacy fix #10014
+    (`ChainPlugin.isInUseAtStartup()` stopping cold-launch probes for
+    Monero/Zcash/EVM when unused, plus `NodeAutoSelector`/`SourceRepick` and
+    EVM Auto-Select); eager `EthereumKit.init()` in `EvmChainPlugin.init`;
+    `ConnectivityManager` `registerNetworkCallback` guard; synchronized
+    `TransactionViewItemFactory` cache; unknown `coinUid` UI fallback in
+    `CoinPage`; transaction history load/pagination race fixes
+    (`HistoryUpdate`, `PageLoads`, `TransactionAdapterWrapper`, etc.); Zcash
+    endpoint URL normalization (`ZcashEndpointUrl`), lagging-vs-unreachable
+    `PingState.NotSynced` (`ZcashEndpointPinger`), and `LocalNetworkAccess`
+    permission handling.
+  - *iOS deadlock, destination, and chain fixes:* `ThorChainKitManager`
+    re-entrant endpoint-switch deadlock fix; account-scoped temporary swap
+    destinations (`DestinationHelper` + `USwapTemporaryDestinationCache`);
+    `ZanoNodeUrlValidator` (`http`/`https` only); Copy Raw Data (`SwapRawData`
+    + 10-minute clipboard expiration in all 9 locales); `@MainActor` commit &
+    cancellation checks in `EvmTransactionService.sync()` /
+    `UtxoTransactionService.sync()`; `ThorChainEndpointManager.hasEndpointChoice`;
+    `Eip20AddressValidator` 32-byte ABI guard; 5-file Merkle syncer hardening;
+    Sepolia Etherscan V2 URL & testnet default transaction source.
+  - *Priority swap fees and EIP-1559 fix:* `FeePriority` enabled for swaps,
+    approvals/revokes, CrossPay, and PrivateSend; legacy gas `+20%` rounded up;
+    `BitcoinFeeRateProvider.recommendedRate` (`max(fastest, halfHour)`); and
+    Android EIP-1559 75th-percentile median tip with fixed
+    `maxFeePerGas = baseFee * 125 / 100 + tip`.
+  - *Targeted v3 swap hygiene & HS `X-API-Key`:* monotonic `quoteGeneration`
+    fence, exact-output `expectedSellAmount` (`exactOutputCost`) ranking,
+    lowercase EVM `.eip20` catalog keys with self-healing cache load, tolerant
+    `/v3/providers` parsing dropping missing/blank IDs, single-read HTTP 400
+    preview error surfacing (Android) / strict preview execution parsing (iOS),
+    `X-Session-Id` rotation on pair change/swap completion, iOS
+    `SwapLegsBuilder` / `SwapHistoryManager` / `freshCoinPrice` / pair-resolver
+    hardening, and app-side Horizontal Systems `X-API-Key` header migration on
+    both platforms.
+- **Six forked kits (verified locally, ready to push & bump):**
+  - `ethereum-kit-android` (`upstream-sync` atop pinned `8048cb1`): whole-phrase
+    already-known regex (`57bd0be`, rejects `"unknown transaction type"`),
+    cross-node `eth_getTransactionByHash` delivery check (`838f055`),
+    per-endpoint `RpcSource.Endpoint` auth + `@HeaderMap`/`X-API-Key` isolation
+    (`101d9d9`, `1540f38`), atomic `UriFailover` (`7988ff4`, `d42db62`), and
+    JitPack build config (`1fd1ac3`); skips `Remove NftKit` (`8681bf8`); drop-in
+    compatible with `Wallet`.
+  - `bitcoin-kit-android` (`upstream-sync` atop pinned `a3db60f4`): Blockchair
+    silent-404 fix (`a49a5a50`), cross-chain serialized 250ms spacing /
+    4-attempt backoff / 2-part offset pagination / Coroutines concurrent-scan &
+    cancellation-safe `BlockchairApiSyncer` (`baec79d5`), and `HsApi`
+    `X-API-Key` isolated to `readManager` (`dce0ea11`); Dogecoin customizations
+    intact; drop-in compatible with `Wallet`.
+  - `market-kit-android` (`upstream-sync` atop pinned `c758774`): `X-API-Key` on
+    both `HsProvider` and `HsNftProvider` (`3b12d2e`); skips
+    `Remove NFT top collections` (`84f3706`); Dogecoin `BlockchainType` intact.
+  - `EvmKit.Swift` (`upstream-sync` local `3171b64` -> `c447d04`): upstream
+    `2.7.1`–`2.10.2` (Sepolia V2 / `coinType = 60` / stored `Chain.isMainNet` /
+    10M gas limit, `EIP1559GasPriceProvider.Priority`, `RpcSource` custom
+    headers / `X-API-Key`, `RpcNode` / `RpcSource.httpPool` failover +
+    `isSafeToResend` + `HsToolKit 2.0.7`, `ApiRpcSyncer` poll/rate-limit/start
+    fixes + `MonotonicClock`) plus Android `57bd0be` whole-phrase
+    `RpcErrorClassifier.isAlreadyBroadcast` parity.
+  - `BitcoinCore.Swift` (`dogecoin-support` local `74331848` -> `8c2c01b5`):
+    Blockchair silent-404 fix, cross-chain `BlockchairRequestScheduler` actor,
+    `BlockchairApiSyncer` lock/generation guard & initial-restore `stopHeight`
+    preservation, fail-loud missing block hashes, and `HsToolKit 2.0.7` floor.
+  - `MarketKit.Swift` (`upstream-sync` local `4270a46` -> `11524ca`):
+    `X-API-Key` on both `HsProvider` and `HsNftProvider` (`758d155`).
+- **Deferred until kit pin bumps:**
+  - *Android (`gradle/libs.versions.toml` pins unchanged):* Tron
+    (`tron-kit-android` `4033245`) failover, `BroadcastUnconfirmed`/`confirmSent`
+    hooks, and endpoint headers; Monero (`monero-kit-android` `6035479`) sweep
+    safety (`SEND_ALL`/`estimateSendAll`/`sendSweep`), in-place node switch /
+    typed `SendResult`, and ping height; Zano (`zano-kit-android` `740513a`)
+    auto-select pinger and send failover / uncertain-broadcast handling; plus
+    kit-side HS `X-API-Key` headers (`BitcoinFamilyPlugin` `HsApi.apiKey`,
+    `FeeRateProvider` `ethEvmHeaders`, `EvmSyncSourceKitMapping` /
+    `TronSyncSourceKitMapping` per-endpoint headers, and `MarketKit` internal
+    header).
+  - *iOS (`Package.swift` / `Package.resolved` pins unchanged):* `EvmKit.Swift`
+    `.high` EIP-1559 priority, `.httpPool(nodes:)` failover + `EvmSyncSource` /
+    `TronKitManager` pattern-matching updates, `isSafeToResend = false` on
+    `MerkleSendRawTransactionJsonRpc` and `CancelTransactionJsonRpc`, Sepolia
+    `coinType: 60` / `gasLimit: 10_000_000` / `isMainNet: false`, `EvmKit` /
+    `TronKit` `X-API-Key` headers, `TronKit.Swift` `1.7.0`/`1.8.0`, and
+    `MarketKit.Swift` / `BitcoinCore.Swift` bumps with CI
+    `refresh_package_resolved`.
+- **Final verification:**
+  - *Android (`Wallet`):* **95 suites, 788 tests, 0 failures** (`--rerun-tasks`,
+    including `ThorChainAffiliatePolicyTest`, `ThorChainDogecoinSwapTest`,
+    `ThorChainZcashDestinationTest`, `ThorchainChainPluginTest`,
+    `ThorNodeSwapTrackerTest`, and `ThorChainAggregatorV3ClientTest`), plus
+    `baseDebug`/`fdroidDebug` Kotlin compilation and `app-base-debug.apk`
+    built via `:app:assembleBaseDebug`.
+  - *Android kits:* `ethereum-kit-android` **43/43** (9 suites) +
+    `assembleDebug`, `bitcoin-kit-android` `dogecoinkit` **93/93** (22 suites)
+    + `litecoinkit` **2/2** (2 suites) + `assembleDebug`, and
+    `market-kit-android` **20/20** (7 suites) + `assembleDebug`.
+  - *iOS (`Wallet-iOS`):* **116/116** modified/new `.swift` files
+    `swiftc -parse` clean + `plutil -lint` OK (`Intents/Info.plist` and all 9
+    `Localizable.strings`) + static compiler/visibility/pinned-kit/parity audit
+    clean (GitHub Actions Xcode 26.4 CI build & test run pending push).
+  - *Swift kits:* **35/35** modified/new `.swift` files `swiftc -parse` clean
+    (`EvmKit.Swift` 26, `BitcoinCore.Swift` 6, `MarketKit.Swift` 3) plus
+    standalone Swift 6.3.3 runtime checks.
+
 ## November 2026 synchronization
 
 Thwallet merged upstream `master` through `be15af281` (557 commits) on the
@@ -179,9 +381,12 @@ Decisions recorded by the maintainer on 2026-11-14:
   own `upstream-sync` branch on 2026-11-15, so the identifier is equal on both
   platforms.
 - **Open parity items from the iOS synchronization** (see the iOS repository's
-  `docs/UPSTREAM_SYNC.md`): iOS refuses a non-transparent ZEC destination on the
-  native THORChain provider and applies strict WalletConnect EVM request
+  `docs/UPSTREAM_SYNC.md`): iOS applies strict WalletConnect EVM request
   parsing; Android has not been compared rule by rule.
+- **ZEC destination guard (parity with iOS).** The native THORChain provider
+  refuses a ZEC output whose destination is not transparent (`t1`/`t3`) before
+  requesting the confirmation quote (`BaseThorChainProvider.validateDestination`,
+  `SwapError.TransparentZcashRequired`, `ThorChainZcashDestinationTest`).
 - **Upstream's `AGENTS.md` is not adopted**; Thwallet's own file is kept.
 
 Upstream's server-published route score is keyed by provider id, so the native

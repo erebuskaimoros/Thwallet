@@ -24,6 +24,12 @@ object ThorChainSwapMemo {
         BlockchainType.Mayachain,
     )
 
+    private val swapPrefixes = setOf("=", "s", "swap")
+
+    /** Whether [memo] starts with a valid THORChain / Maya swap action prefix (`=`, `s`, `SWAP`). */
+    fun isSwapMemo(memo: String): Boolean =
+        memo.substringBefore(':').lowercase() in swapPrefixes
+
     /** The destination address named by [memo], or null when the memo has none. */
     fun destination(memo: String): String? =
         memo.split(":").getOrNull(2)
@@ -31,14 +37,19 @@ object ThorChainSwapMemo {
             ?.takeIf { it.isNotBlank() }
 
     /**
-     * Throws when [memo] does not deliver to [expectedDestination] on [destinationChain].
+     * Throws when [memo] is not a swap memo or does not deliver to [expectedDestination] on
+     * [destinationChain].
      *
-     * Addresses are compared in the canonical form of their encoding: EVM hex ignoring case, and
-     * single-case bech32 / CashAddr folded to lowercase. Everything else — Base58 (Solana, Tron,
-     * legacy Bitcoin), Zcash, and any mixed-case string — is compared exactly, because a case
-     * change there yields a different or invalid address.
+     * Addresses are compared in the canonical form of their encoding: EVM hex ignoring case,
+     * single-case bech32 / CashAddr (and Zcash `tex1` bech32m) folded to lowercase. Everything
+     * else — Base58 (Solana, Tron, legacy Bitcoin, Zcash `t1`/`t3`), Zcash unified/shielded,
+     * and any mixed-case string — is compared exactly, because a case change there yields a
+     * different or invalid address.
      */
     fun requireDestination(memo: String, expectedDestination: String, destinationChain: BlockchainType) {
+        if (!isSwapMemo(memo)) {
+            throw IllegalStateException("Swap memo has an unexpected action prefix")
+        }
         val actual = destination(memo)
         val matches = actual != null &&
                 canonical(actual, destinationChain) == canonical(expectedDestination, destinationChain)
@@ -50,6 +61,7 @@ object ThorChainSwapMemo {
     private fun canonical(address: String, chain: BlockchainType): String = when {
         chain.isEvm -> address.lowercase()
         chain in caseInsensitiveEncodingChains && address.isSingleCase() -> withoutCashAddrPrefix(address).lowercase()
+        chain == BlockchainType.Zcash && address.startsWith("tex1", ignoreCase = true) && address.isSingleCase() -> address.lowercase()
         else -> address
     }
 

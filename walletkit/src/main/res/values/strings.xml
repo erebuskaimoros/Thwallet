@@ -645,6 +645,13 @@
     <string name="PrivateSend_Caution_BufferUnknown">The fee shown is an upper estimate; the final cost may be lower.</string>
     <string name="PrivateSend_NotAvailable">Memo is not available when Private Send is on.</string>
 
+    <string name="Send_NodeSwitched_Title">Node switched</string>
+    <string name="Send_NodeSwitched_Description">The node stopped responding, so the wallet moved to %s. Check the details and send again.</string>
+    <string name="Send_MaybeSent_Title">Transaction may have been sent</string>
+    <string name="Send_MaybeSent_Description">The node did not confirm the transaction, so it may have been sent. Check the transaction history before sending again.</string>
+    <string name="Send_MaybeSent_Checking">The node did not confirm the transaction. The wallet is switching to another node to check whether it was sent.</string>
+    <string name="Send_MaybeSent_NotFound">The wallet moved to %s and did not find the transaction there. Check the transaction history before sending again.</string>
+
     <!-- Send Evm Settings -->
 
     <string name="SendEvmSettings_Title">Fee Settings</string>
@@ -1429,6 +1436,7 @@
     <!--Node/server selection, shared by the per-chain network settings screens-->
     <string name="NetworkSettings_AutoSelect">Auto-Select</string>
     <string name="NetworkSettings_Unreachable">Unreachable</string>
+    <string name="NetworkSettings_NotSynced">Not Synced</string>
     <string name="NetworkSettings_Latency">%d ms</string>
 
     <!--Add Monero Node-->
@@ -1449,6 +1457,7 @@
         \n\nOff → transactions are shown only after confirmations from the network (slower, but safer and more private).</string>
     <string name="MoneroNodeSettings_Trusted">Trusted</string>
     <string name="MoneroNodeSettings_Description">Choose the node Unstoppable app should use for synchronizing wallet(s).</string>
+    <string name="EvmNetwork_AutoSelectDescription">Switch to another provider when the selected one fails</string>
     <string name="MoneroNodeSettings_AutoSelectDescription">Automatically use the fastest node</string>
     <string name="ZanoNodeSettings_Description">Choose the node Unstoppable app should use for synchronizing wallet(s).</string>
     <!--Zcash Endpoint Settings-->

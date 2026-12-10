@@ -37,6 +37,7 @@ val BlockchainType.memoRidesOpReturn: Boolean
         BlockchainType.BitcoinCash,
         BlockchainType.ECash,
         BlockchainType.Litecoin,
+        BlockchainType.Dogecoin,
         BlockchainType.Dash,
             -> true
 
@@ -55,6 +56,7 @@ val BlockchainType.memoDelivery: MemoDelivery
         BlockchainType.BitcoinCash,
         BlockchainType.ECash,
         BlockchainType.Litecoin,
+        BlockchainType.Dogecoin,
         BlockchainType.Dash,
             -> MemoDelivery.OnChainPublic
 

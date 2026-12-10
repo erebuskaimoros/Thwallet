@@ -39,12 +39,13 @@ object SwapProviderCacheHelper {
         val records = dao.getByProvider(providerId)
         if (records.isEmpty()) return null
 
-        val queries = records.mapNotNull { TokenQuery.fromId(it.tokenQueryId) }
-        val tokensMap = App.marketKit.tokens(queries).associate { it.tokenQuery.id to it }
+        val queries = records.mapNotNull { TokenQuery.fromId(it.tokenQueryId)?.let(USwapProvider::normalizeTokenQuery) }
+        val tokensMap = App.marketKit.tokens(queries).associate { USwapProvider.catalogKey(it.tokenQuery) to it }
 
         val result = mutableMapOf<Token, T>()
         for (record in records) {
-            val token = tokensMap[record.tokenQueryId] ?: continue
+            val key = TokenQuery.fromId(record.tokenQueryId)?.let(USwapProvider::catalogKey) ?: record.tokenQueryId
+            val token = tokensMap[key] ?: continue
             val data = deserialize(record.data) ?: continue
             result[token] = data
         }
@@ -76,7 +77,7 @@ object SwapProviderCacheHelper {
         val records = data.map { (token, value) ->
             SwapProviderAssetRecord(
                 providerId = providerId,
-                tokenQueryId = token.tokenQuery.id,
+                tokenQueryId = USwapProvider.catalogKey(token.tokenQuery),
                 data = serialize(value),
                 timestamp = timestamp
             )

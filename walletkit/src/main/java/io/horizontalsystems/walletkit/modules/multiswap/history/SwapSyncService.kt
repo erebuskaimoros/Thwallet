@@ -1,15 +1,12 @@
 package io.horizontalsystems.walletkit.modules.multiswap.history
 
 import android.util.Log
-import io.horizontalsystems.walletkit.BuildConfig
-import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.Clearable
-import io.horizontalsystems.walletkit.core.managers.APIClient
 import io.horizontalsystems.walletkit.core.providers.IAppConfigProvider
-import io.horizontalsystems.walletkit.entities.SimulateFailSwapMode
 import io.horizontalsystems.walletkit.entities.SwapRecord
 import io.horizontalsystems.walletkit.modules.multiswap.providers.IMultiSwapProvider
-import io.horizontalsystems.walletkit.modules.multiswap.providers.MultiSwapProviderRegistry
+import io.horizontalsystems.walletkit.modules.multiswap.providers.ThorNodeSwapTracker
+import io.horizontalsystems.walletkit.modules.multiswap.providers.USwapApiClient
 import io.horizontalsystems.walletkit.modules.multiswap.providers.UnstoppableAPI
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -20,18 +17,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
+import java.util.concurrent.ConcurrentHashMap
 
 class SwapSyncService(
     private val swapRecordManager: SwapRecordManager,
     appConfigProvider: IAppConfigProvider,
+    private val thorNodeSwapTracker: ThorNodeSwapTracker = ThorNodeSwapTracker(),
 ) : Clearable {
 
-    private val unstoppableAPI = APIClient.build(
-        appConfigProvider.uswapApiBaseUrl,
-        mapOf("x-api-key" to appConfigProvider.uswapApiKey)
-    ).create(UnstoppableAPI::class.java)
+    private val unstoppableAPI: UnstoppableAPI = USwapApiClient.get(appConfigProvider)
 
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val sessionIdsBySwapId = ConcurrentHashMap<String, String>()
 
     fun start() {
         coroutineScope.launch {
@@ -45,16 +42,24 @@ class SwapSyncService(
     /**
      * Reports a broadcast inbound tx hash to the provider's backend, off the send path: funds have
      * moved, so the screen must not wait on it, and a failure only costs the server its head start
-     * on tracking (it discovers the deposit on its own).
+     * on tracking (it discovers the deposit on its own, and `/v3/track` also carries `inboundTxHash`).
      */
-    fun reportInboundTxHash(provider: IMultiSwapProvider, providerSwapId: String, txHash: String) {
+    fun reportInboundTxHash(
+        provider: IMultiSwapProvider,
+        providerSwapId: String,
+        txHash: String,
+        sessionId: String? = null,
+    ) {
+        if (!sessionId.isNullOrBlank()) {
+            sessionIdsBySwapId[providerSwapId] = sessionId
+        }
         coroutineScope.launch {
             try {
-                provider.reportInboundTxHash(providerSwapId, txHash)
+                provider.reportInboundTxHash(providerSwapId, txHash, sessionId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                Log.e("SwapSyncService", "Failed to report inbound tx hash for $providerSwapId: ${e.message}", e)
+                Log.e(TAG, "Failed to report inbound tx hash for $providerSwapId: ${e.message}", e)
             }
         }
     }
@@ -75,41 +80,84 @@ class SwapSyncService(
             syncAllBridgeRecord(record)
             return
         }
+
+        val target = SwapTrackRequestBuilder.build(record) ?: return
+
+        when (target) {
+            is SwapTrackRequestBuilder.TrackTarget.DirectThorNode -> syncDirectThorNodeRecord(record, target)
+            is SwapTrackRequestBuilder.TrackTarget.Recorded -> syncRecordedSwap(record, target.request)
+        }
+    }
+
+    private suspend fun syncDirectThorNodeRecord(
+        record: SwapRecord,
+        target: SwapTrackRequestBuilder.TrackTarget.DirectThorNode,
+    ) {
         try {
-            val call = SwapTrackRequestBuilder.build(record)
-            var request = call.request
-            // Only the stateless readers take the debug flag; /v3/track accepts the uuid alone.
-            if (BuildConfig.DEBUG &&
-                App.localStorage.simulateFailSwap == SimulateFailSwapMode.Server &&
-                call.endpoint != SwapTrackRequestBuilder.Endpoint.Recorded
-            ) {
-                request = request.copy(testActionRequired = true)
-            }
-            val response = when (call.endpoint) {
-                SwapTrackRequestBuilder.Endpoint.Recorded -> unstoppableAPI.track(request)
-                SwapTrackRequestBuilder.Endpoint.Evm -> unstoppableAPI.trackEvm(request)
-                SwapTrackRequestBuilder.Endpoint.Thorchain -> unstoppableAPI.trackThorchain(request)
-            }
+            val result = thorNodeSwapTracker.track(
+                inboundTxHash = target.inboundTxHash,
+                expectedToAddress = target.expectedToAddress,
+                expectedToAsset = target.expectedToAsset,
+                tokenInBlockchainTypeUid = target.tokenInBlockchainTypeUid,
+                tokenOutBlockchainTypeUid = target.tokenOutBlockchainTypeUid,
+            ) ?: return
 
-            if (record.transactionHash == null && response.hash != null) {
-                swapRecordManager.updateTransactionHash(record.id, response.hash)
-            }
-
-            val outboundHash = response.legs
-                ?.firstOrNull { leg ->
-                    leg.type == "native_send" &&
-                            (leg.toAsset == response.toAsset || leg.toAddress == response.toAddress) &&
-                            leg.hash != null
-                }
-                ?.hash
-
+            val outboundHash = result.outboundTransactionHash
             if (outboundHash != null && outboundHash != record.outboundTransactionHash) {
                 swapRecordManager.updateOutboundTransactionHash(record.id, outboundHash)
             }
 
-            val mappedStatus = mapStatus(response) ?: return
+            val mappedStatus = result.status ?: return
             val currentStatus = runCatching { SwapStatus.valueOf(record.status) }.getOrNull()
-            val newPauseReason = response.meta?.pauseReason?.takeIf { mappedStatus == SwapStatus.ActionRequired }
+            val newAmountOut = result.amountOut?.toBigDecimalOrNull()
+            val amountOutChanged = newAmountOut != null &&
+                newAmountOut > BigDecimal.ZERO &&
+                result.amountOut != record.amountOut
+
+            if (mappedStatus == currentStatus && !amountOutChanged) return
+
+            if (newAmountOut != null && newAmountOut > BigDecimal.ZERO) {
+                swapRecordManager.updateStatusAndAmountOut(record.id, mappedStatus, result.amountOut, null)
+            } else {
+                swapRecordManager.updateStatus(record.id, mappedStatus, null)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.e(TAG, "Failed to sync THORNode record ${record.id}: ${e.message}", e)
+        }
+    }
+
+    private suspend fun syncRecordedSwap(
+        record: SwapRecord,
+        request: UnstoppableAPI.Request.Track,
+    ) {
+        try {
+            val sessionId = sessionIdsBySwapId[request.uuid]
+            val response = USwapApiClient.executeWithRetry(
+                operation = "track",
+                maxAttempts = 2,
+            ) {
+                unstoppableAPI.track(request, sessionId)
+            }
+
+            if (record.transactionHash == null && !response.hash.isNullOrBlank()) {
+                swapRecordManager.updateTransactionHash(record.id, response.hash)
+            }
+
+            val mappedStatus = mapStatus(response)
+            if (mappedStatus != null && mappedStatus in TERMINAL_STATUSES) {
+                sessionIdsBySwapId.remove(request.uuid)
+            }
+            val outboundHash = extractOutboundHash(response, mappedStatus)
+            if (outboundHash != null && outboundHash != record.outboundTransactionHash) {
+                swapRecordManager.updateOutboundTransactionHash(record.id, outboundHash)
+            }
+
+            if (mappedStatus == null) return
+            val currentStatus = runCatching { SwapStatus.valueOf(record.status) }.getOrNull()
+            val newPauseReason = (response.meta?.pauseReason ?: response.legs?.firstNotNullOfOrNull { it.meta?.pauseReason })
+                ?.takeIf { mappedStatus == SwapStatus.ActionRequired }
             val statusChanged = mappedStatus != currentStatus
             val pauseReasonChanged = newPauseReason != record.pauseReason
 
@@ -121,11 +169,10 @@ class SwapSyncService(
             } else {
                 swapRecordManager.updateStatus(record.id, mappedStatus, newPauseReason)
             }
-        } catch (e: IllegalArgumentException) {
-            // Provider not supported for tracking — skip silently
-            Log.e("SwapSyncService", "Provider not supported for tracking: ${record.providerId}", e)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
-            Log.e("SwapSyncService", "Failed to sync record ${record.id}: ${e.message}", e)
+            Log.e(TAG, "Failed to sync record ${record.id}: ${e.message}", e)
         }
     }
 
@@ -149,8 +196,10 @@ class SwapSyncService(
             } else {
                 swapRecordManager.updateStatus(record.id, newStatus, null)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
-            Log.e("SwapSyncService", "Failed to sync AllBridge record ${record.id}: ${e.message}")
+            Log.e(TAG, "Failed to sync AllBridge record ${record.id}: ${e.message}")
         }
     }
 
@@ -164,38 +213,67 @@ class SwapSyncService(
         return if (receive.blockTime != null) SwapStatus.Completed else SwapStatus.Sending
     }
 
-    private fun mapStatus(response: UnstoppableAPI.Response.Track): SwapStatus? = when (response.status) {
-        // `signed`: the inbound tx hash is on the record, the deposit is not yet observed.
-        "not_started", "signed" -> SwapStatus.Depositing
-        "pending", "swapping" -> {
-            val activeLeg = response.legs?.firstOrNull { it.status != "completed" }
-            when (activeLeg?.type) {
-                "swap" -> {
-                    SwapStatus.Swapping
-                }
-
-                "native_send" -> {
-                    val isOutbound = activeLeg.toAsset == response.toAsset || activeLeg.toAddress == response.toAddress
-                    if (isOutbound) SwapStatus.Sending else SwapStatus.Depositing
-                }
-
-                else -> SwapStatus.Swapping
-            }
-        }
-
-        "completed" -> SwapStatus.Completed
-        "refunded" -> SwapStatus.Refunded
-        "failed" -> SwapStatus.Failed
-        "expired" -> SwapStatus.Expired
-        "action_required" -> SwapStatus.ActionRequired
-        else -> null // "unknown" — leave status unchanged
-    }
-
     override fun clear() {
         coroutineScope.cancel()
     }
 
     companion object {
-        private const val POLL_INTERVAL_MS = 30_000L
+        private const val TAG = "SwapSyncService"
+        private const val POLL_INTERVAL_MS = 60_000L
+        private val TERMINAL_STATUSES = setOf(
+            SwapStatus.Completed,
+            SwapStatus.Refunded,
+            SwapStatus.Failed,
+            SwapStatus.Expired,
+        )
+
+        internal fun mapStatus(response: UnstoppableAPI.Response.Track): SwapStatus? = when (response.status) {
+            // `committing`: commit in progress; `not_started`/`signed`: deposit not yet observed.
+            "committing", "not_started", "signed" -> SwapStatus.Depositing
+            "pending", "swapping" -> {
+                val activeLeg = response.legs?.firstOrNull { it.status != "completed" }
+                when (activeLeg?.type) {
+                    "swap" -> SwapStatus.Swapping
+
+                    "native_send" -> {
+                        if (isOutboundLeg(activeLeg, response)) SwapStatus.Sending else SwapStatus.Depositing
+                    }
+
+                    else -> SwapStatus.Swapping
+                }
+            }
+
+            "completed" -> SwapStatus.Completed
+            "refunded" -> SwapStatus.Refunded
+            "failed" -> SwapStatus.Failed
+            "expired" -> SwapStatus.Expired
+            "action_required" -> SwapStatus.ActionRequired
+            else -> null // "unknown" — leave status unchanged
+        }
+
+        internal fun extractOutboundHash(
+            response: UnstoppableAPI.Response.Track,
+            mappedStatus: SwapStatus?,
+        ): String? {
+            val legs = response.legs.orEmpty()
+            if (mappedStatus == SwapStatus.Refunded) {
+                return legs.firstOrNull { leg ->
+                    leg.meta?.refund == true && !leg.hash.isNullOrBlank()
+                }?.hash
+            }
+            return legs.firstOrNull { leg ->
+                leg.type == "native_send" &&
+                    leg.meta?.refund != true &&
+                    isOutboundLeg(leg, response) &&
+                    !leg.hash.isNullOrBlank()
+            }?.hash
+        }
+
+        private fun isOutboundLeg(
+            leg: UnstoppableAPI.Response.Track.Leg,
+            response: UnstoppableAPI.Response.Track,
+        ): Boolean =
+            (!response.toAsset.isNullOrBlank() && leg.toAsset == response.toAsset) ||
+                (!response.toAddress.isNullOrBlank() && leg.toAddress == response.toAddress)
     }
 }

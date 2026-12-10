@@ -199,11 +199,13 @@ class SwapInfoViewModel(
         return numberFormatter.formatFiatShort(fiat, symbol, decimals)
     }
 
-    private fun buildProviderTxUrl(providerId: String, txHash: String?, depositAddress: String?): String? = when (providerId) {
-        THORCHAIN_PROVIDER_ID, "u_${UProvider.ThorChain.id}" -> txHash?.let { "https://thorchain.net/tx/$it" }
-        MAYA_PROVIDER_ID, "u_${UProvider.Maya.id}" -> txHash?.let { "https://www.mayascan.org/tx/$it" }
-        "u_${UProvider.Near.id}" -> depositAddress?.let { "https://explorer.near-intents.org/transactions/$it" }
-        else -> null
+    companion object {
+        internal fun buildProviderTxUrl(providerId: String, txHash: String?, depositAddress: String?): String? = when (providerId) {
+            THORCHAIN_PROVIDER_ID, "u_${UProvider.ThorChain.id}", "u_THORCHAIN_MEMOLESS" -> txHash?.let { "https://thorchain.net/tx/$it" }
+            MAYA_PROVIDER_ID, "u_${UProvider.Maya.id}" -> txHash?.let { "https://www.mayascan.org/tx/$it" }
+            "u_${UProvider.Near.id}" -> depositAddress?.let { "https://explorer.near-intents.org/transactions/$it" }
+            else -> null
+        }
     }
 
     private fun buildTxUrl(blockchainTypeUid: String, txHash: String): String? =

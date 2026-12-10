@@ -20,6 +20,7 @@ import io.horizontalsystems.walletkit.modules.multiswap.history.SwapOperation
 import io.horizontalsystems.walletkit.modules.multiswap.history.SwapRecordManager
 import io.horizontalsystems.walletkit.modules.multiswap.history.SwapStatus
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.AbstractSendTransactionService
+import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.FeePriority
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionResult
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionServiceFactory
@@ -346,7 +347,7 @@ class PrivateSendConfirmViewModel(
                 swapRecordManager.updateTransactionHash(recordId, txHash)
                 // Best-effort and off the critical path: funds have moved, so the screen must
                 // not wait on the report, and tracking resolves the send without it.
-                App.swapSyncService.reportInboundTxHash(preview.provider, order.providerSwapId, txHash)
+                App.swapSyncService.reportInboundTxHash(preview.provider, order.providerSwapId, txHash, preview.sessionId)
             }
 
             // The recipient is a wallet-external address worth suggesting next time.
@@ -395,6 +396,7 @@ class PrivateSendConfirmViewModel(
     private fun commitFailure(error: Throwable): SwapCommitFailure = when (error) {
         PrivateSendError.RateChanged -> SwapCommitFailure.RateChanged
         PrivateSendError.PreviewExpired -> SwapCommitFailure.RefreshRequired
+        PrivateSendError.AddressBlacklisted -> SwapCommitFailure.AddressBlacklisted
         else -> SwapCommitFailure.Failed
     }
 
@@ -459,7 +461,7 @@ class PrivateSendConfirmViewModel(
                 request = request,
                 btcParams = btcParams,
                 manager = App.privateSendManager,
-                sendTransactionService = SendTransactionServiceFactory.create(request.token),
+                sendTransactionService = SendTransactionServiceFactory.create(request.token, FeePriority.Priority),
                 currencyManager = App.currencyManager,
                 timerService = TimerService(),
                 swapRecordManager = App.swapRecordManager,

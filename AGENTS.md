@@ -56,14 +56,24 @@
 
 ## Build and test
 
-Use JDK 17 and the checked-in Gradle wrapper.
+Use JDK 17 and the checked-in Gradle wrapper. On macOS where
+`/usr/libexec/java_home -v 17` falls back to Java 8, set Homebrew OpenJDK 17
+explicitly; in isolated worktrees or kit forks without `local.properties`, also
+set `ANDROID_HOME`.
 
 ```bash
-./gradlew assembleDebug
+export JAVA_HOME=/opt/homebrew/opt/openjdk@17
+export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
+./gradlew :app:assembleBaseDebug
+./gradlew :app:testBaseDebugUnitTest
 ./gradlew test
 ./gradlew lint
 ```
 
+- Prefer `:app:testBaseDebugUnitTest` (or `:app:testFdroidDebugUnitTest`) over
+  ambiguous `:app:testDebugUnitTest` across build flavors.
+- Serialize Gradle invocations per worktree (do not run overlapping Gradle
+  builds against the same module build directories).
 - Unit tests live under each module's `src/test/` tree.
 - Instrumentation tests live under each Android module's `src/androidTest/` tree.
 - Prefer Kotlin coroutines and Flow for new reactive code.

@@ -3,11 +3,11 @@ package io.horizontalsystems.walletkit.modules.privatesend
 import android.util.Log
 import com.google.gson.Gson
 import io.horizontalsystems.walletkit.core.ILocalStorage
-import io.horizontalsystems.walletkit.core.managers.APIClient
 import io.horizontalsystems.walletkit.core.providers.IAppConfigProvider
 import io.horizontalsystems.walletkit.modules.multiswap.providers.IMultiSwapProvider
 import io.horizontalsystems.walletkit.modules.multiswap.providers.MultiSwapProviderRegistry
 import io.horizontalsystems.walletkit.modules.multiswap.providers.SwapHelper
+import io.horizontalsystems.walletkit.modules.multiswap.providers.USwapApiClient
 import io.horizontalsystems.walletkit.modules.multiswap.providers.USwapProvider
 import io.horizontalsystems.walletkit.modules.multiswap.providers.UnstoppableAPI
 import io.horizontalsystems.marketkit.models.BlockchainType
@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import retrofit2.HttpException
 import java.math.BigDecimal
+import java.util.UUID
 
 /**
  * The private send stack: which tokens can be sent privately, and committing an order.
@@ -42,10 +43,7 @@ class PrivateSendManager(
     appConfigProvider: IAppConfigProvider,
     private val localStorage: ILocalStorage,
 ) {
-    private val unstoppableAPI = APIClient.build(
-        appConfigProvider.uswapApiBaseUrl,
-        mapOf("x-api-key" to appConfigProvider.uswapApiKey),
-    ).create(UnstoppableAPI::class.java)
+    private val unstoppableAPI: UnstoppableAPI = USwapApiClient.get(appConfigProvider)
 
     private val gson = Gson()
     private val syncMutex = Mutex()
@@ -125,8 +123,10 @@ class PrivateSendManager(
 
         if (providers.isEmpty()) throw PrivateSendError.TokenUnsupported
 
+        val sessionId = UUID.randomUUID().toString()
+
         val provider = if (providers.size > 1) {
-            selectCheapestProvider(providers, token, request.amountOut) ?: providers.first()
+            selectCheapestProvider(providers, token, request.amountOut, sessionId) ?: providers.first()
         } else {
             providers.first()
         }
@@ -148,6 +148,7 @@ class PrivateSendManager(
                 destinationAddress = request.recipient,
                 refundAddress = refundAddress,
                 slippage = IMultiSwapProvider.DEFAULT_SLIPPAGE,
+                sessionId = sessionId,
             )
         } catch (e: CancellationException) {
             throw e
@@ -199,6 +200,7 @@ class PrivateSendManager(
             refundAddress = refundAddress,
             estimatedTime = route.estimatedTime?.total,
             previewedAt = System.currentTimeMillis(),
+            sessionId = sessionId,
         )
     }
 
@@ -211,7 +213,7 @@ class PrivateSendManager(
         val token = preview.request.token
 
         val commit = try {
-            preview.provider.commitPreview(preview.previewToken)
+            preview.provider.commitPreview(preview.previewToken, sessionId = preview.sessionId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -226,10 +228,9 @@ class PrivateSendManager(
             throw PrivateSendError.CommitFailed()
         }
 
-        // `execution.chain` is sometimes a chain id ("56") and sometimes a name ("bsc"), so
-        // only a recognised chain that resolves to a *different* blockchain is treated as a
-        // mismatch. An unrecognised string is not evidence of disagreement.
-        val executionBlockchainType = execution.chain?.let { USwapProvider.chainIdBlockchainTypes[it] }
+        // `execution.chain` is a chain CODE ("ETH", "BSC", "BTC") on THORChain Aggregator v3
+        // (and may be a chain id on legacy fixtures), so resolve both forms.
+        val executionBlockchainType = execution.chain?.let { USwapProvider.executionChainBlockchainType(it) }
         if (executionBlockchainType != null && executionBlockchainType != token.blockchainType) {
             throw PrivateSendError.CommitFailed()
         }
@@ -305,28 +306,25 @@ class PrivateSendManager(
         if (stored != null && age in 0 until SYNC_INTERVAL) return
 
         try {
-            val providerIds = unstoppableAPI.providers()
+            val providerIds = USwapApiClient.executeWithRetry(
+                operation = "privateSend.providers",
+                maxAttempts = 3,
+            ) {
+                unstoppableAPI.providers()
+            }
                 .filter {
-                    it.isConfidential &&
-                            !it.suspended &&
-                            it.executionType == supportedExecutionType
+                    !it.provider.isNullOrEmpty() &&
+                        it.quotes &&
+                        it.isConfidential &&
+                        it.exactOutput &&
+                        !it.suspended &&
+                        it.executionType == supportedExecutionType
                 }
                 .map { it.provider }
 
             confidentialServerIds = providerIds
-
-            if (providerIds.isNotEmpty()) {
-                localStorage.privateSendProviderIds = gson.toJson(providerIds)
-                localStorage.privateSendProviderIdsSyncTime = System.currentTimeMillis()
-            } else {
-                // An empty filtered list is honoured for this session but neither persisted
-                // nor timestamped: it can also mean a server that doesn't send executionType
-                // or the privacy marker yet, and locking "[]" in for the whole sync interval
-                // (and across restarts) would keep the feature dark long after the server
-                // starts sending them. Clearing storage keeps the next sync retrying.
-                localStorage.privateSendProviderIds = null
-                localStorage.privateSendProviderIdsSyncTime = 0
-            }
+            localStorage.privateSendProviderIds = gson.toJson(providerIds)
+            localStorage.privateSendProviderIdsSyncTime = System.currentTimeMillis()
 
             _availabilityFlow.value++
         } catch (e: CancellationException) {
@@ -336,18 +334,23 @@ class PrivateSendManager(
         }
     }
 
-    // Every route delivers the identical requested output, so the cheapest deposit wins.
+    // Every route delivers the identical requested output, so the cheapest deposit wins
+    // (ranked by `expectedSellAmount` asc, falling back to `sellAmount`).
     private suspend fun selectCheapestProvider(
         providers: List<USwapProvider>,
         token: Token,
         amountOut: BigDecimal,
+        sessionId: String,
     ): USwapProvider? = coroutineScope {
         val rated = providers.map { provider ->
             async {
                 try {
-                    val rate = provider.privateSendRate(token, amountOut, IMultiSwapProvider.DEFAULT_SLIPPAGE)
-                    val sellAmount = rate.routes.orEmpty().mapNotNull { it.sellAmount }.minOrNull()
-                    Triple(provider, sellAmount, rate.providerErrors.orEmpty())
+                    val rate = provider.privateSendRate(token, amountOut, IMultiSwapProvider.DEFAULT_SLIPPAGE, sessionId)
+                    val expectedCost = rate.routes.orEmpty()
+                        .filter { it.sellAmount != null }
+                        .mapNotNull { it.exactOutputCost }
+                        .minOrNull()
+                    Triple(provider, expectedCost, rate.providerErrors.orEmpty())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
@@ -370,6 +373,8 @@ class PrivateSendManager(
         // stale), then the provider refusal it may carry (same fields as a /v3/rate
         // providerError), then the HTTP status.
         if (error is UnstoppableAPI.CommitException) {
+            if (error.isAddressBlacklisted) return PrivateSendError.AddressBlacklisted
+
             when (error.status) {
                 "rate_changed" -> return PrivateSendError.RateChanged
                 "refresh_required" -> return PrivateSendError.PreviewExpired
@@ -383,13 +388,20 @@ class PrivateSendManager(
         }
 
         if (error is HttpException) {
+            val parsedError = parseProviderError(error)
+            if (parsedError?.errorCode == "addressBlacklisted" ||
+                (error.code() == 403 && parsedError?.errorCode == "addressBlacklisted")
+            ) {
+                return PrivateSendError.AddressBlacklisted
+            }
+
             if (error.code() == 503) return PrivateSendError.ProviderSuspended
 
             // A failed /v3/preview answers with the provider error as its body, carrying the same
             // minimumAmount / maximumAmount / errorCode fields /v3/rate reports in
             // `providerErrors`. Only the parsed fields are read — the body itself is never
             // rendered, because it is raw server text.
-            parseProviderError(error)?.let { providerError ->
+            parsedError?.let { providerError ->
                 reason(listOf(providerError))?.let { return it }
             }
 
@@ -430,7 +442,16 @@ class PrivateSendManager(
     // providerErrors array and the single error body of a failed /v3/preview or /v3/commit. Returns null when
     // nothing is recognisable, so each caller decides its own fallback.
     private fun reason(providerErrors: List<UnstoppableAPI.Response.ProviderError>): PrivateSendError? {
-        val outOfRange = providerErrors.filter { it.errorCode == "amountOutOfRange" }
+        if (providerErrors.any { it.errorCode == "addressBlacklisted" }) {
+            return PrivateSendError.AddressBlacklisted
+        }
+
+        if (providerErrors.any { it.errorCode == "providerSuspended" || it.errorCode == "assetSuspended" }) {
+            return PrivateSendError.ProviderSuspended
+        }
+
+        val amountRangeCodes = setOf("amountOutOfRange", "amountTooSmall", "amountTooBig")
+        val outOfRange = providerErrors.filter { it.errorCode in amountRangeCodes }
 
         outOfRange.mapNotNull { it.minimumAmount }.minOrNull()?.let {
             return PrivateSendError.BelowMinimum(it)
@@ -446,10 +467,7 @@ class PrivateSendManager(
         }
         if (exactOutputDeclined) return PrivateSendError.ExactOutputUnsupported
 
-        // An amountOutOfRange that carries no figures is still a route-level refusal, and "no
-        // private route for this token and amount" is honest about it. Anything else is not
-        // ours to interpret.
-        val routeLevelCodes = setOf("amountOutOfRange", "routeNotFound")
+        val routeLevelCodes = setOf("amountOutOfRange", "amountTooSmall", "amountTooBig", "routeNotFound", "fixedRateUnavailable")
         val recognised = providerErrors.any { it.errorCode in routeLevelCodes }
 
         return if (recognised) PrivateSendError.NoRoute else null
@@ -458,7 +476,20 @@ class PrivateSendManager(
     companion object {
         private const val TAG = "PrivateSendManager"
         private const val SYNC_INTERVAL = 6 * 60 * 60 * 1000L // 6 hours
-        private val FALLBACK_SERVER_IDS = listOf("NEAR_CONFIDENTIAL")
+        private val FALLBACK_SERVER_IDS = emptyList<String>()
+
+        /**
+         * Among the routes served by [venueIds], the venue expected to take the least for the
+         * requested output. A route without a deposit amount cannot be funded, so it never
+         * competes.
+         */
+        fun cheapestVenueId(routes: List<UnstoppableAPI.Response.Route>, venueIds: List<String>): String? {
+            val ids = venueIds.map { it.uppercase() }
+            return routes
+                .filter { route -> route.providerId?.uppercase() in ids && route.sellAmount != null }
+                .minByOrNull { it.exactOutputCost!! }
+                ?.providerId
+        }
 
         // Chains whose own transactions already hide the sender: Monero and Zano by
         // protocol, Zcash when spending from the shielded pool (a shielded-input send to

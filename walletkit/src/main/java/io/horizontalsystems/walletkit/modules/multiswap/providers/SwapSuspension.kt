@@ -137,6 +137,7 @@ object CanonicalAssetId {
         EvmNetworkCatalog.sei to "SEI",
         EvmNetworkCatalog.hyperEvm to "HYPEREVM",
         BlockchainType.RobinhoodChain to "ROBINHOOD",
+        BlockchainType.Arc to "ARC",
         BlockchainType.Tron to "TRON",
         BlockchainType.Solana to "SOL",
         BlockchainType.Ton to "TON",
@@ -144,6 +145,7 @@ object CanonicalAssetId {
         BlockchainType.Xrp to "XRP",
         BlockchainType.Near to "NEAR",
         BlockchainType.Thorchain to "THOR",
+        BlockchainType.Mayachain to "MAYA",
     )
 
     /**
@@ -174,6 +176,7 @@ object CanonicalAssetId {
         EvmNetworkCatalog.sei to "SEI",
         EvmNetworkCatalog.hyperEvm to "HYPE",
         BlockchainType.RobinhoodChain to "ETH",
+        BlockchainType.Arc to "USDC",
         BlockchainType.Tron to "TRX",
         BlockchainType.Solana to "SOL",
         BlockchainType.Ton to "TON",
@@ -181,6 +184,7 @@ object CanonicalAssetId {
         BlockchainType.Xrp to "XRP",
         BlockchainType.Near to "NEAR",
         BlockchainType.Thorchain to "RUNE",
+        BlockchainType.Mayachain to "CACAO",
     )
 
     private const val WSOL_MINT = "So11111111111111111111111111111111111111112"
@@ -276,7 +280,8 @@ data class SwapSuspensionIndex(
          * matched to the server's policy entry.
          */
         private val serverIdOverrides = mapOf(
-            PANCAKE_V3_PROVIDER_ID.uppercase() to "PANCAKESWAP",
+            PANCAKE_V3_PROVIDER_ID.uppercase() to UProvider.PancakeSwap.id,
+            UNISWAP_V3_PROVIDER_ID.uppercase() to UProvider.Uniswap.id,
         )
 
         /**

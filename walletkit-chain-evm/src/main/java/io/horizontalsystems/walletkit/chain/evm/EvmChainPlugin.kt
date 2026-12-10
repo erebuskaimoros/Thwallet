@@ -16,6 +16,7 @@ import io.horizontalsystems.walletkit.core.address.Eip20AddressValidator
 import io.horizontalsystems.walletkit.core.chain.ChainKeyRow
 import io.horizontalsystems.walletkit.core.chain.ChainPlugin
 import io.horizontalsystems.walletkit.core.managers.EvmKitManagerRegistry
+import io.horizontalsystems.walletkit.core.managers.EvmSourcePinger
 import io.horizontalsystems.walletkit.core.managers.evmTransactionSource
 import io.horizontalsystems.walletkit.core.managers.RestoreSettings
 import io.horizontalsystems.walletkit.core.stats.StatPage
@@ -71,6 +72,16 @@ import kotlin.reflect.KClass
  * providers, key rows, error conversion) are contributed by the Ethereum instance only.
  */
 class EvmChainPlugin(override val blockchainType: BlockchainType) : ChainPlugin {
+
+    init {
+        // ethereum-kit hashes through a security provider that EthereumKit.init() registers.
+        // It has to be in place before the first adapter is created: a hash that fails inside
+        // a kit class initializer leaves that class unusable for the rest of the process.
+        // Adapters are created concurrently with onAppStart, so that hook is too late.
+        if (isFamilyAnchor) {
+            EthereumKit.init()
+        }
+    }
 
     // EVM transfers carry no memo; the calldata comes from the kit via depositTransferData.
     override fun sendTransactionData(
@@ -139,9 +150,15 @@ class EvmChainPlugin(override val blockchainType: BlockchainType) : ChainPlugin 
     override fun statusInfo(): Map<String, Any>? = evmKitManager.statusInfo
 
     override suspend fun onAppStart() {
-        if (isFamilyAnchor) {
-            EthereumKit.init()
-        }
+        // Auto-Select: probe only chains in use. The kit already falls over between built-in
+        // sources on its own; this only moves the preferred one when the stored source is
+        // dead, stale or clearly slower.
+        if (!isInUseAtStartup()) return
+        App.evmSyncSourceManager.repickOnStartup(
+            blockchainType,
+            EvmSourcePinger.lagThreshold(blockchainType),
+            EvmSourcePinger::probe,
+        )
     }
 
     override suspend fun swapDestinationAddress(account: Account): String? =

@@ -96,4 +96,33 @@ class ThorChainSwapMemoTest {
             ThorChainSwapMemo.requireDestination("=:BTC.BTC", recipient, BlockchainType.Bitcoin)
         }
     }
+
+    @Test
+    fun requireDestination_acceptsSwapAliasesAndRejectsNonSwapActionPrefixes() {
+        ThorChainSwapMemo.requireDestination("SWAP:BTC.BTC:$recipient:0/1/0", recipient, BlockchainType.Bitcoin)
+        ThorChainSwapMemo.requireDestination("s:BTC.BTC:$recipient:0/1/0", recipient, BlockchainType.Bitcoin)
+
+        for (nonSwap in listOf("ADD:BTC.BTC:$recipient", "WITHDRAW:BTC.BTC:$recipient", "BOND:$recipient:$recipient")) {
+            assertThrows(nonSwap, IllegalStateException::class.java) {
+                ThorChainSwapMemo.requireDestination(nonSwap, recipient, BlockchainType.Bitcoin)
+            }
+        }
+    }
+
+    @Test
+    fun requireDestination_zcashTransparentIsExactAndTexBech32mHandlesSingleCase() {
+        val t1 = "t1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU"
+        val tex = "tex1qexampletransparentonly00000000000000"
+
+        ThorChainSwapMemo.requireDestination("=:ZEC.ZEC:$t1:0/1/0", t1, BlockchainType.Zcash)
+        ThorChainSwapMemo.requireDestination("=:ZEC.ZEC:$tex:0/1/0", tex, BlockchainType.Zcash)
+        ThorChainSwapMemo.requireDestination("=:ZEC.ZEC:${tex.uppercase()}:0/1/0", tex, BlockchainType.Zcash)
+
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainSwapMemo.requireDestination("=:ZEC.ZEC:${t1.lowercase()}:0/1/0", t1, BlockchainType.Zcash)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainSwapMemo.requireDestination("=:ZEC.ZEC:${tex.replaceFirst("q", "Q")}:0/1/0", tex, BlockchainType.Zcash)
+        }
+    }
 }

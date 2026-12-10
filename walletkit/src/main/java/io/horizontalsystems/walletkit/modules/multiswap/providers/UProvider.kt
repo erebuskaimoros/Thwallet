@@ -1,5 +1,13 @@
 package io.horizontalsystems.walletkit.modules.multiswap.providers
 
+/**
+ * THORChain Swap Aggregator v3 providers (`https://api.thorchain.org/v3/`).
+ *
+ * Legacy Unstoppable-only providers (`QUICKEX`, `LETSEXCHANGE`, `STEALTHEX`, `EXOLIX`, `CCE`,
+ * `SWAPUZ`, `LIZEX`, `BITANIA`, `XSWAP`, `PEGASUS`, `SOROSWAP`, `AQUARIUS`, `STELLARBROKER`,
+ * `NEAR_CONFIDENTIAL`) are retired in [MultiSwapProviderRegistry] for historical SwapRecord
+ * rendering and are never requested on `/v3/rate` or `/v3/tokens`.
+ */
 enum class UProvider(
     val id: String,
     val title: String,
@@ -11,175 +19,46 @@ enum class UProvider(
     val isSingleTransactionSwap: Boolean,
     // Provider accepts plain sends to its deposit address (any output type) on UTXO
     // chains (Bitcoin-family, Zcash, Monero, Zano). Providers with special tx
-    // requirements (e.g. thorchain memos) must be false and handled separately if ever needed.
+    // requirements (e.g. thorchain memos) must be false and handled separately.
     val supportsSimpleUtxoTransactions: Boolean,
-    // Takes a unified ZEC address as the refund target of a ZEC sell. App data: /v3/providers
-    // does not publish which ZEC address types a provider accepts. Transfer venues validate a
-    // refund as transparent (QuickEx and StealthEX reject `u1`), Maya refunds to the address in
-    // the memo (Sapling receiver), NEAR's 1Click to an Orchard one. A provider with the flag also
-    // gets the refund address as `sourceAddress`, and the refund itself is the shielded-only
-    // unified address (see ZcashSellAddresses).
+    // Fallback ZEC refund policy when route-level `addressRules` is absent: takes a unified
+    // ZEC address as the refund target of a ZEC sell. When `addressRules` is present on a
+    // route from `/v3/rate` or `/v3/preview`, it takes precedence over this static default.
     val acceptsUnifiedZcashRefund: Boolean = false,
 ) {
     Near(
-        "NEAR",
-        "Near",
-        SwapProviderType.DEX,
-        false,
-        false,
-        true,
+        id = "NEAR",
+        title = "Near",
+        type = SwapProviderType.DEX,
+        aml = false,
+        amlPrecheck = false,
+        requireTerms = true,
         isEvm = false,
         isSingleTransactionSwap = false,
         supportsSimpleUtxoTransactions = true,
         acceptsUnifiedZcashRefund = true,
     ),
-    // NEAR's confidential rail: the swap executes on a private shard, so the payout cannot be
-    // linked on-chain to the deposit. Quoted on the swap screen like any other provider and
-    // also the rail behind private send (see MultiSwapProviderRegistry.confidentialProviders).
-    // Refunds a ZEC sell to the transparent address: whether its payout bridge pays a unified
-    // address without a transparent receiver is unverified.
-    NearConfidential(
-        "NEAR_CONFIDENTIAL",
-        "Near Confidential",
-        SwapProviderType.DEX,
-        false,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    QuickEx(
-        "QUICKEX",
-        "QuickEx",
-        SwapProviderType.CEX,
-        true,
-        true,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    LetsExchange(
-        "LETSEXCHANGE",
-        "LetsExchange",
-        SwapProviderType.CEX,
-        true,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    StealthEx(
-        "STEALTHEX",
-        "StealthEX",
-        SwapProviderType.CEX,
-        true,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    Exolix(
-        "EXOLIX",
-        "Exolix",
-        SwapProviderType.CEX,
-        true,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    Cce(
-        "CCE",
-        "CCE Cash",
-        SwapProviderType.CEX,
-        true,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    Swapuz(
-        "SWAPUZ",
-        "Swapuz",
-        SwapProviderType.CEX,
-        false,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    Lizex(
-        "LIZEX",
-        "Lizex",
-        SwapProviderType.CEX,
-        true,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    Bitania(
-        "BITANIA",
-        "Bitania",
-        SwapProviderType.CEX,
-        true,
-        false,
-        true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    XSwap(
-        id = "XSWAP",
-        title = "XSwap",
-        type = SwapProviderType.CEX,
-        aml = true,
+    Barter(
+        id = "BARTER",
+        title = "Barter",
+        type = SwapProviderType.DEX,
+        aml = false,
         amlPrecheck = false,
         requireTerms = true,
-        isEvm = false,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
-    ),
-    Barter(
-        "BARTER",
-        "Barter",
-        SwapProviderType.DEX,
-        true,
-        false,
-        true,
         isEvm = true,
         isSingleTransactionSwap = true,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
     ),
     Circle(
-        "CIRCLE",
-        "Circle CCTP",
-        SwapProviderType.DEX,
-        false,
-        false,
-        true,
-        isEvm = true,
-        isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = false
-    ),
-    Pegasus(
-        id = "PEGASUS",
-        title = "PegasusSwap",
-        type = SwapProviderType.CEX,
-        aml = true,
+        id = "CIRCLE",
+        title = "Circle CCTP",
+        type = SwapProviderType.DEX,
+        aml = false,
         amlPrecheck = false,
         requireTerms = true,
-        isEvm = false,
+        isEvm = true,
         isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = true
+        supportsSimpleUtxoTransactions = false,
     ),
     Jupiter(
         id = "JUPITER",
@@ -190,7 +69,7 @@ enum class UProvider(
         requireTerms = true,
         isEvm = false,
         isSingleTransactionSwap = true,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
     ),
     Lifi(
         id = "LIFI",
@@ -203,7 +82,7 @@ enum class UProvider(
         // Cross-chain default; a same-chain LI.FI pair IS a single tx —
         // USwapProvider.isSingleTransactionSwap resolves that per pair.
         isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
     ),
     // Same-token 1:1 bridge (not a swap) for XLM and classic SHX between Stellar and
     // Ethereum via Axelar's Interchain Token Service. Both legs are server-built signed
@@ -218,10 +97,10 @@ enum class UProvider(
         isEvm = false,
         // Cross-chain: the signed inbound tx is followed by Axelar's GMP delivery leg.
         isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
     ),
-    // Routes execute as thorchain_deposit: a vault deposit carrying the swap memo. UTXO sells
-    // need the vault's input and change rules rather than a plain send (see USwapProvider).
+    // Active THORChain Aggregator v3 provider (`u_THORCHAIN`); pays and refunds ZEC to
+    // transparent/TEX addresses only (`acceptsUnifiedZcashRefund = false`).
     ThorChain(
         id = "THORCHAIN",
         title = "THORChain",
@@ -231,7 +110,8 @@ enum class UProvider(
         requireTerms = false,
         isEvm = false,
         isSingleTransactionSwap = false,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
+        acceptsUnifiedZcashRefund = false,
     ),
     Maya(
         id = "MAYACHAIN",
@@ -246,7 +126,7 @@ enum class UProvider(
         acceptsUnifiedZcashRefund = true,
     ),
     // Same-chain EVM aggregator routes as server-built signed transactions. No token list:
-    // assets are the raw contract addresses on the sell token's chain.
+    // assets are raw contract addresses on the sell token's chain.
     OneInch(
         id = "ONEINCH",
         title = "1inch",
@@ -256,7 +136,7 @@ enum class UProvider(
         requireTerms = false,
         isEvm = true,
         isSingleTransactionSwap = true,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
     ),
     Uniswap(
         id = "UNISWAP",
@@ -267,20 +147,43 @@ enum class UProvider(
         requireTerms = false,
         isEvm = true,
         isSingleTransactionSwap = true,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
     ),
-    // One card for the Stellar-native DEX routes: /v3/rate fans out over SOROSWAP, AQUARIUS
-    // and STELLAR_DEX and the best-priced route is previewed with that provider. The id is
-    // the server's STELLARBROKER entry, which swap records made through this card carry.
-    Stellar(
-        id = "STELLARBROKER",
-        title = "StellarBroker",
+    PancakeSwap(
+        id = "PANCAKESWAP_API",
+        title = "PancakeSwap",
+        type = SwapProviderType.DEX,
+        aml = false,
+        amlPrecheck = false,
+        requireTerms = false,
+        isEvm = true,
+        isSingleTransactionSwap = true,
+        supportsSimpleUtxoTransactions = false,
+    ),
+    // Stellar-native DEX routes served directly by STELLAR_DEX as server-built XDR envelopes.
+    StellarDex(
+        id = "STELLAR_DEX",
+        title = "Stellar DEX",
         type = SwapProviderType.DEX,
         aml = false,
         amlPrecheck = false,
         requireTerms = true,
         isEvm = false,
         isSingleTransactionSwap = true,
-        supportsSimpleUtxoTransactions = false
+        supportsSimpleUtxoTransactions = false,
+    ),
+    // Private 2-hop / same-asset routing aggregator (`privacy: "basic"`, `exactOutput: false`).
+    // Offered on the ordinary swap screen; not eligible for exact-output PrivateSend.
+    HoudiniPrivate(
+        id = "HOUDINI_PRIVATE",
+        title = "Houdini Swap",
+        type = SwapProviderType.DEX,
+        aml = false,
+        amlPrecheck = false,
+        requireTerms = true,
+        isEvm = false,
+        isSingleTransactionSwap = false,
+        supportsSimpleUtxoTransactions = true,
+        acceptsUnifiedZcashRefund = false,
     );
 }

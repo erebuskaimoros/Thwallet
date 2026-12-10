@@ -1,11 +1,11 @@
 {
   "providers": [
-    "QUICKEX"
+    "NEAR"
   ],
   "sellAsset": "BTC.BTC",
   "sellAmount": "0.002",
-  "buyAsset": "XMR.XMR",
-  "expectedBuyAmount": "0.30786298",
+  "buyAsset": "ETH.ETH",
+  "expectedBuyAmount": "0.06157259",
   "minBuyAmount": null,
   "fees": [
     {
@@ -13,21 +13,21 @@
       "chain": "BTC",
       "asset": "BTC.BTC",
       "amount": "0.000005",
-      "protocol": "QUICKEX"
+      "protocol": "NEAR"
     },
     {
       "type": "service",
       "chain": "BTC",
       "asset": "BTC.BTC",
       "amount": "0.00002",
-      "protocol": "QUICKEX"
+      "protocol": "NEAR"
     },
     {
       "type": "inbound",
       "amount": "0.00000678",
       "chain": "BTC",
       "asset": "BTC.BTC",
-      "protocol": "QUICKEX"
+      "protocol": "NEAR"
     }
   ],
   "estimatedTime": {
@@ -36,7 +36,7 @@
     "outbound": 240,
     "total": 1230
   },
-  "amlPolicy": "good",
+  "amlPolicy": "fair",
   "accuracy": {
     "matched": 4,
     "total": 4,

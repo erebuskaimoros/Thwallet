@@ -5,7 +5,8 @@ import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.Clearable
 import io.horizontalsystems.walletkit.modules.multiswap.providers.IMultiSwapProvider
 import io.horizontalsystems.walletkit.modules.multiswap.providers.MultiSwapProviderRegistry
-import io.horizontalsystems.walletkit.modules.multiswap.providers.SwapProviderInfoManager
+import io.horizontalsystems.walletkit.modules.multiswap.providers.SwapSuspensionIndex
+import io.horizontalsystems.walletkit.modules.multiswap.providers.USwapProvider
 import io.horizontalsystems.marketkit.models.Token
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -16,18 +17,21 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.math.BigDecimal
+import java.util.UUID
 
 class SwapQuoteService(
     // Callers with restricted execution capabilities (e.g. smart accounts that
     // can only broadcast a subset of providers) pass their own set.
     private val allProviders: List<IMultiSwapProvider> = MultiSwapProviderRegistry.allProviders,
-    private val providerInfoManager: SwapProviderInfoManager = App.swapProviderInfoManager,
+    private val suspensionsFlow: StateFlow<SwapSuspensionIndex> = App.swapProviderInfoManager.suspensionsFlow,
+    private val syncSuspensions: suspend () -> Unit = { App.swapProviderInfoManager.sync() },
 ) : Clearable {
     private val tag = "SwapQuoteService"
 
@@ -56,12 +60,30 @@ class SwapQuoteService(
 
     private var coroutineScope = CoroutineScope(Dispatchers.Default)
     private var quotingJob: Job? = null
+    // Cancelling a quotation is cooperative: one whose fetch has already returned still runs its
+    // publication. The generation it was started under tells it that it has been superseded, and
+    // the lock keeps that check and its writes from interleaving with the next quotation's reset.
+    private val publishLock = Any()
+    private var quotationGeneration = 0
     private var startProvidersJob: Job? = null
 
+    // One X-Session-Id per swap session so /v3/rate, /v3/preview, /v3/commit, and /v3/signed
+    // correlate cleanly; rotated once a swap completes (direct or via recipient page).
+    @Volatile
+    private var sessionId: String = UUID.randomUUID().toString()
+
+    fun startNewSession() {
+        sessionId = UUID.randomUUID().toString()
+    }
+
+    internal fun currentSessionId(): String = sessionId
+
     fun start() {
+        startNewSession()
+
         // Read before the sync is launched, so an index landing before the collector subscribes
         // still reads as a change rather than arriving as the collector's own first value.
-        val startingSuspensions = providerInfoManager.suspensionsFlow.value
+        val startingSuspensions = suspensionsFlow.value
 
         val initialQuotation = launchGuarded("initial quotation") {
             startProviders()
@@ -69,7 +91,7 @@ class SwapQuoteService(
         }
 
         launchGuarded("suspension sync") {
-            providerInfoManager.sync()
+            syncSuspensions()
         }
 
         launchGuarded("suspension updates") {
@@ -82,7 +104,7 @@ class SwapQuoteService(
             // selection untouched, so this is the only thing that re-runs quotation for it. Not
             // silent: the visible quotes may name a provider that has just been suspended, and
             // the index only emits when it actually changed, so the refresh is rare.
-            providerInfoManager.suspensionsFlow
+            suspensionsFlow
                 .dropWhile { it == startingSuspensions }
                 .collect {
                     try {
@@ -138,7 +160,7 @@ class SwapQuoteService(
     }
 
     private fun emitState() {
-        _stateFlow.update {
+        val snapshot = synchronized(publishLock) {
             State(
                 amountIn = amountIn,
                 tokenIn = tokenIn,
@@ -150,14 +172,18 @@ class SwapQuoteService(
                 error = error,
             )
         }
+        _stateFlow.update { snapshot }
     }
 
     private fun runQuotation(silent: Boolean = false) {
         quotingJob?.cancel()
-        quoting = false
-        quotes = listOf()
-        quote = null
-        error = null
+        val generation = synchronized(publishLock) {
+            quoting = false
+            quotes = listOf()
+            quote = null
+            error = null
+            ++quotationGeneration
+        }
 
         if (!silent) {
             emitState()
@@ -170,7 +196,7 @@ class SwapQuoteService(
         if (tokenIn != null && tokenOut != null) {
             // Read once, here: quotation runs from both the main thread and the sync collector, so
             // the flow's own atomic read is what keeps the two from seeing different indexes.
-            val suspensions = providerInfoManager.suspensionsFlow.value
+            val suspensions = suspensionsFlow.value
 
             val supportedProviders = allProviders.filter { provider ->
                 // Checked here, in the one place every provider passes through, rather than inside
@@ -180,31 +206,47 @@ class SwapQuoteService(
             }
 
             if (supportedProviders.isEmpty()) {
-                error = NoSupportedSwapProvider()
-                emitState()
+                val updated = synchronized(publishLock) {
+                    if (generation != quotationGeneration) return@synchronized false
+                    error = NoSupportedSwapProvider()
+                    true
+                }
+                if (updated) emitState()
             } else if (amountIn != null && amountIn > BigDecimal.ZERO) {
                 if (!silent) {
-                    quoting = true
-                    emitState()
+                    val updated = synchronized(publishLock) {
+                        if (generation != quotationGeneration) return@synchronized false
+                        quoting = true
+                        true
+                    }
+                    if (updated) emitState()
                 }
 
+                val currentSessionId = sessionId
                 quotingJob = coroutineScope.launch {
-                    quotes = fetchQuotes(supportedProviders, tokenIn, tokenOut, amountIn)
+                    val fetchedQuotes = fetchQuotes(supportedProviders, tokenIn, tokenOut, amountIn, currentSessionId)
 
-                    if (preferredProvider != null && quotes.none { it.provider == preferredProvider }) {
-                        preferredProvider = null
+                    val published = synchronized(publishLock) {
+                        if (generation != quotationGeneration) return@synchronized false
+
+                        quotes = fetchedQuotes
+
+                        if (preferredProvider != null && quotes.none { it.provider == preferredProvider }) {
+                            preferredProvider = null
+                        }
+
+                        if (quotes.isEmpty()) {
+                            error = SwapRouteNotFound()
+                        } else {
+                            quote = preferredProvider
+                                ?.let { provider -> quotes.find { it.provider == provider } }
+                                ?: quotes.firstOrNull()
+                        }
+
+                        quoting = false
+                        true
                     }
-
-                    if (quotes.isEmpty()) {
-                        error = SwapRouteNotFound()
-                    } else {
-                        quote = preferredProvider
-                            ?.let { provider -> quotes.find { it.provider == provider } }
-                            ?: quotes.firstOrNull()
-                    }
-
-                    quoting = false
-                    emitState()
+                    if (published) emitState()
                 }
             }
         }
@@ -215,25 +257,16 @@ class SwapQuoteService(
         tokenIn: Token,
         tokenOut: Token,
         amountIn: BigDecimal,
-    ) = coroutineScope {
-        supportedProviders
-            .map { provider ->
-                async {
-                    try {
-                        withTimeout(5000) {
-                            val quote = provider.fetchQuote(tokenIn, tokenOut, amountIn)
-                            SwapProviderQuote(provider = provider, swapQuote = quote)
-                        }
-                    } catch (e: Throwable) {
-                        Log.e(tag, "fetchQuoteError: ${provider.id}", e)
-                        null
-                    }
-                }
-            }
-            .awaitAll()
-            .filterNotNull()
-            .sortedByDescending { it.amountOut }
-    }
+        sessionId: String,
+    ): List<SwapProviderQuote> = fetchQuotes(
+        supportedProviders = supportedProviders,
+        tokenIn = tokenIn,
+        tokenOut = tokenOut,
+        amountIn = amountIn,
+        batchTimeoutMs = BATCH_QUOTE_TIMEOUT_MS,
+        directTimeoutMs = DIRECT_QUOTE_TIMEOUT_MS,
+        sessionId = sessionId,
+    )
 
     fun setAmount(v: BigDecimal?) {
         if (amountIn == v) return
@@ -282,8 +315,10 @@ class SwapQuoteService(
     }
 
     fun selectQuote(quote: SwapProviderQuote) {
-        preferredProvider = quote.provider
-        this.quote = quote
+        synchronized(publishLock) {
+            preferredProvider = quote.provider
+            this.quote = quote
+        }
 
         emitState()
     }
@@ -293,7 +328,9 @@ class SwapQuoteService(
     }
 
     fun onActionStarted(quote: SwapProviderQuote?) {
-        preferredProvider = quote?.provider
+        synchronized(publishLock) {
+            preferredProvider = quote?.provider
+        }
     }
 
     fun onActionCompleted() {
@@ -310,4 +347,78 @@ class SwapQuoteService(
         val quote: SwapProviderQuote?,
         val error: Throwable?,
     )
+
+    companion object {
+        private const val TAG = "SwapQuoteService"
+        private const val DIRECT_QUOTE_TIMEOUT_MS = 5_000L
+        private const val BATCH_QUOTE_TIMEOUT_MS = 10_000L
+
+        internal suspend fun fetchQuotes(
+            supportedProviders: List<IMultiSwapProvider>,
+            tokenIn: Token,
+            tokenOut: Token,
+            amountIn: BigDecimal,
+            batchTimeoutMs: Long = BATCH_QUOTE_TIMEOUT_MS,
+            directTimeoutMs: Long = DIRECT_QUOTE_TIMEOUT_MS,
+            sessionId: String = UUID.randomUUID().toString(),
+        ): List<SwapProviderQuote> = coroutineScope {
+            val uSwapProviders = supportedProviders.filterIsInstance<USwapProvider>()
+            val otherProviders = supportedProviders.filterNot { it is USwapProvider }
+
+            // Batch aggregator providers sharing the same (sellAsset, buyAsset, chainId) into a
+            // single POST /v3/rate call so we stay well within the 60 req/min IP rate limit.
+            val rateBatches = USwapProvider.groupRateBatches(uSwapProviders, tokenIn, tokenOut)
+
+            val batchJobs = rateBatches.map { (batchKey, providers) ->
+                async {
+                    try {
+                        withTimeoutOrNull(batchTimeoutMs) {
+                            USwapProvider.fetchBatchQuotes(
+                                providers = providers,
+                                batchKey = batchKey,
+                                tokenIn = tokenIn,
+                                tokenOut = tokenOut,
+                                amountIn = amountIn,
+                                sessionId = sessionId,
+                            )
+                        } ?: run {
+                            val ids = providers.joinToString(",") { it.id }
+                            runCatching { Log.w(TAG, "fetchBatchQuotesTimeout: [$ids]") }
+                            emptyList()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        val ids = providers.joinToString(",") { it.id }
+                        runCatching { Log.e(TAG, "fetchBatchQuotesError: [$ids]", e) }
+                        emptyList()
+                    }
+                }
+            }
+
+            val otherJobs = otherProviders.map { provider ->
+                async {
+                    try {
+                        withTimeoutOrNull(directTimeoutMs) {
+                            val quote = provider.fetchQuote(tokenIn, tokenOut, amountIn)
+                            listOf(SwapProviderQuote(provider = provider, swapQuote = quote))
+                        } ?: run {
+                            runCatching { Log.w(TAG, "fetchQuoteTimeout: ${provider.id}") }
+                            emptyList()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        runCatching { Log.e(TAG, "fetchQuoteError: ${provider.id}", e) }
+                        emptyList()
+                    }
+                }
+            }
+
+            (batchJobs + otherJobs)
+                .awaitAll()
+                .flatten()
+                .sortedByDescending { it.amountOut }
+        }
+    }
 }

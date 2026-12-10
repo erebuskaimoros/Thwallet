@@ -16,13 +16,19 @@ enum class SwapStatus {
 enum class PauseReason {
     OverdueWithFunds,
     Aml,
-    Frozen;
+    Frozen,
+    KycRequired,
+    ProviderError,
+    ManualReview;
 
     companion object {
         fun fromApi(value: String?): PauseReason? = when (value) {
             "overdue_with_funds" -> OverdueWithFunds
             "aml" -> Aml
             "frozen" -> Frozen
+            "kyc_required" -> KycRequired
+            "provider_error" -> ProviderError
+            "manual_review" -> ManualReview
             else -> null
         }
     }

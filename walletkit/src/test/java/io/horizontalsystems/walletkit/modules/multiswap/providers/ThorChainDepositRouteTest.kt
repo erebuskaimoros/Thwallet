@@ -209,4 +209,97 @@ class ThorChainDepositRouteTest {
     fun `evm calldata is not checked on other methods`() {
         ThorChainDepositRoute.requireEvmCalldata(ByteArray(0), BigInteger.ZERO, execution(method = "signed_transaction"), eth, amountEth)
     }
+
+    // --- Memo destination & vault deposit method enforcement ---
+
+    @Test
+    fun `requireMemoDestination accepts matching destination on THORCHAIN vault deposits across chains`() {
+        val btcDest = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+        val ethDest = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+        val thorDest = "thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0"
+        val zecT1 = "t1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU"
+
+        ThorChainDepositRoute.requireMemoDestination(
+            execution(memo = "=:b:$btcDest:27504/1/0").copy(protocol = "THORCHAIN"),
+            btcDest,
+            BlockchainType.Bitcoin,
+        )
+        ThorChainDepositRoute.requireMemoDestination(
+            execution(memo = "=:ETH.ETH:${ethDest.lowercase()}/0xrefund:0/1/0").copy(protocol = "THORCHAIN"),
+            ethDest,
+            BlockchainType.Ethereum,
+        )
+        ThorChainDepositRoute.requireMemoDestination(
+            execution(memo = "=:BTC-BTC:$thorDest:0/1/0").copy(protocol = "THORCHAIN"),
+            thorDest,
+            BlockchainType.Thorchain,
+        )
+        ThorChainDepositRoute.requireMemoDestination(
+            execution(memo = "=:ZEC.ZEC:$zecT1:0/1/0").copy(protocol = "THORCHAIN"),
+            zecT1,
+            BlockchainType.Zcash,
+        )
+    }
+
+    @Test
+    fun `requireMemoDestination rejects mismatched, missing, or non-swap memos on THORCHAIN vault deposits`() {
+        val expectedBtc = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainDepositRoute.requireMemoDestination(
+                execution(memo = "=:BTC.BTC:bc1qattacker000000000000000000000000000000:0/1/0").copy(protocol = "THORCHAIN"),
+                expectedBtc,
+                BlockchainType.Bitcoin,
+            )
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainDepositRoute.requireMemoDestination(
+                execution(memo = null).copy(protocol = "THORCHAIN"),
+                expectedBtc,
+                BlockchainType.Bitcoin,
+            )
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainDepositRoute.requireMemoDestination(
+                execution(memo = "   ").copy(protocol = "THORCHAIN"),
+                expectedBtc,
+                BlockchainType.Bitcoin,
+            )
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainDepositRoute.requireMemoDestination(
+                execution(memo = "ADD:BTC.BTC:$expectedBtc").copy(protocol = "THORCHAIN"),
+                expectedBtc,
+                BlockchainType.Bitcoin,
+            )
+        }
+        // Non-thorchain_deposit methods pass untouched.
+        ThorChainDepositRoute.requireMemoDestination(
+            execution(method = "transfer", memo = null),
+            expectedBtc,
+            BlockchainType.Bitcoin,
+        )
+    }
+
+    @Test
+    fun `requireVaultDeposit refuses missing or downgraded execution methods for THORCHAIN and MAYACHAIN`() {
+        ThorChainDepositRoute.requireVaultDeposit(UProvider.ThorChain, execution())
+        ThorChainDepositRoute.requireVaultDeposit(UProvider.Maya, execution())
+
+        for (vaultProvider in listOf(UProvider.ThorChain, UProvider.Maya)) {
+            assertThrows(IllegalStateException::class.java) {
+                ThorChainDepositRoute.requireVaultDeposit(vaultProvider, null)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                ThorChainDepositRoute.requireVaultDeposit(vaultProvider, execution(method = "transfer"))
+            }
+            assertThrows(IllegalStateException::class.java) {
+                ThorChainDepositRoute.requireVaultDeposit(vaultProvider, execution(method = "signed_transaction"))
+            }
+        }
+
+        // Non-vault providers are unaffected.
+        ThorChainDepositRoute.requireVaultDeposit(UProvider.Near, null)
+        ThorChainDepositRoute.requireVaultDeposit(UProvider.OneInch, execution(method = "signed_transaction"))
+    }
 }

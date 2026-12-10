@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose) // MainActivity hosts the Compose nav entry
@@ -14,8 +16,50 @@ kotlin {
 
 // buildConfigField expects a Java expression, so plain strings need embedded quotes
 fun com.android.build.api.dsl.VariantDimension.buildConfigFieldString(name: String, value: String) {
-    buildConfigField("String", name, "\"$value\"")
+    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    buildConfigField("String", name, "\"$escaped\"")
 }
+
+val localProperties = Properties().apply {
+    val localPropsFile = rootProject.file("local.properties")
+    if (localPropsFile.isFile) {
+        localPropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun resolveSwapConfig(names: List<String>, defaultValue: String = ""): String {
+    for (name in names) {
+        val gradleProp = providers.gradleProperty(name).orNull?.trim()
+        if (!gradleProp.isNullOrEmpty()) return gradleProp
+
+        val envValue = System.getenv(name)?.trim()
+        if (!envValue.isNullOrEmpty()) return envValue
+
+        val localProp = localProperties.getProperty(name)?.trim()
+        if (!localProp.isNullOrEmpty()) return localProp
+    }
+    return defaultValue
+}
+
+val thorchainAggregatorBaseUrl = resolveSwapConfig(
+    names = listOf(
+        "THORCHAIN_AGGREGATOR_BASE_URL",
+        "USWAP_API_BASE_URL",
+        "thorchainAggregatorBaseUrl",
+        "uswapApiBaseUrl",
+    ),
+    defaultValue = "https://api.thorchain.org/v3/",
+).let { url -> if (url.endsWith("/")) url else "$url/" }
+
+val thorchainAggregatorApiKey = resolveSwapConfig(
+    names = listOf(
+        "THORCHAIN_AGGREGATOR_API_KEY",
+        "USWAP_API_KEY",
+        "thorchainAggregatorApiKey",
+        "uswapApiKey",
+    ),
+    defaultValue = "",
+)
 
 android {
     namespace = "io.horizontalsystems.bankwallet"
@@ -45,6 +89,8 @@ android {
         buildConfigFieldString("WALLET_CONNECT_APP_META_DATA_URL", "unstoppable.money")
         buildConfigFieldString("WALLET_CONNECT_APP_META_DATA_ICON", "https://raw.githubusercontent.com/horizontalsystems/HS-Design/master/PressKit/UW-AppIcon-on-light.png")
         buildConfigFieldString("THORCHAIN_API_KEY", "THORCHAIN_APIJ4R0S3UWZI8GEXTQ")
+        buildConfigFieldString("USWAP_API_BASE_URL", thorchainAggregatorBaseUrl)
+        buildConfigFieldString("USWAP_API_KEY", thorchainAggregatorApiKey)
 
         buildConfigField("boolean", "FDROID_BUILD", "false")
 
@@ -69,19 +115,14 @@ android {
 
     flavorDimensions += "distribution"
 
-    val uswapApiKeyAndroid = "a32d6d05ef80c878c49eb7692aa6e2b36c4c0c7777b89e2c3c4d8e512a7cea61"
-    val uswapApiKeyFdroid = "6e928d1db31e481ae57d42f34a9b7d58a64d7e2380f7ea696e652bd9a0ee516e"
-
     productFlavors {
         create("base") {
             dimension = "distribution"
-            buildConfigFieldString("USWAP_API_KEY", uswapApiKeyAndroid)
         }
 
         create("fdroid") {
             dimension = "distribution"
             buildConfigField("boolean", "FDROID_BUILD", "true")
-            buildConfigFieldString("USWAP_API_KEY", uswapApiKeyFdroid)
         }
 
         create("fdroidCi") {
@@ -89,7 +130,6 @@ android {
             applicationIdSuffix = ".fdroidci"
             buildConfigField("boolean", "FDROID_BUILD", "true")
             signingConfig = signingConfigs.getByName("test")
-            buildConfigFieldString("USWAP_API_KEY", uswapApiKeyFdroid)
         }
 
         create("ci") {
@@ -99,7 +139,6 @@ android {
             signingConfig = signingConfigs.getByName("test")
             buildConfigFieldString("APP_LINKS_HOST", "dev.unstoppable.money")
             manifestPlaceholders["appLinksHost"] = "dev.unstoppable.money"
-            buildConfigFieldString("USWAP_API_KEY", uswapApiKeyAndroid)
         }
     }
 
@@ -134,7 +173,6 @@ android {
             buildConfigFieldString("CHAINALYSIS_API_KEY", "928bb256db73f1cb93e1b3366a145d9fbe06e28581c8b665b82ad70bbfef1db4")
             buildConfigFieldString("HASH_DIT_BASE_URL", "https://service.hashdit.io/v2/hashdit/")
             buildConfigFieldString("HASH_DIT_API_KEY", "aGMkgODYiUFtTYrSRcEZsIfPHeASOlGYXClJZNWF")
-            buildConfigFieldString("USWAP_API_BASE_URL", "https://swap-dev.unstoppable.money/api/v3/")
             buildConfigFieldString("FASTNEAR_API_KEY", "184c62a885391e6992a550bce09a95920db5d4a95589ddf0e5932e074f6ad6b6")
         }
 
@@ -168,7 +206,6 @@ android {
             buildConfigFieldString("CHAINALYSIS_API_KEY", "928bb256db73f1cb93e1b3366a145d9fbe06e28581c8b665b82ad70bbfef1db4")
             buildConfigFieldString("HASH_DIT_BASE_URL", "https://service.hashdit.io/v2/hashdit/")
             buildConfigFieldString("HASH_DIT_API_KEY", "aGMkgODYiUFtTYrSRcEZsIfPHeASOlGYXClJZNWF")
-            buildConfigFieldString("USWAP_API_BASE_URL", "https://swap-api.unstoppable.money/v3/")
             buildConfigFieldString("FASTNEAR_API_KEY", "184c62a885391e6992a550bce09a95920db5d4a95589ddf0e5932e074f6ad6b6")
         }
     }

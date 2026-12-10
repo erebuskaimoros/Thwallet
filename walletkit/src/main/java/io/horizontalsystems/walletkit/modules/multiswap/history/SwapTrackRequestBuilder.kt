@@ -1,93 +1,60 @@
 package io.horizontalsystems.walletkit.modules.multiswap.history
 
-import io.horizontalsystems.walletkit.modules.multiswap.providers.PANCAKE_V3_PROVIDER_ID
-import io.horizontalsystems.walletkit.modules.multiswap.providers.UNISWAP_V3_PROVIDER_ID
-import io.horizontalsystems.walletkit.modules.multiswap.providers.ONEINCH_PROVIDER_ID
-import io.horizontalsystems.walletkit.modules.multiswap.providers.MAYA_PROVIDER_ID
-import io.horizontalsystems.walletkit.modules.multiswap.providers.THORCHAIN_PROVIDER_ID
 import io.horizontalsystems.walletkit.entities.SwapRecord
-import io.horizontalsystems.walletkit.modules.multiswap.providers.UProvider
+import io.horizontalsystems.walletkit.modules.multiswap.providers.THORCHAIN_PROVIDER_ID
 import io.horizontalsystems.walletkit.modules.multiswap.providers.UnstoppableAPI
 
 object SwapTrackRequestBuilder {
 
-    // The track endpoint a record is tracked through.
-    //   Recorded  — our USwap-mediated swaps; tracked by the record uuid alone.
-    //   Evm       — native single-tx EVM swaps (1inch/Uniswap/Pancake); stateless reader.
-    //   Thorchain — native THORChain/Mayachain swaps; stateless reader.
-    enum class Endpoint { Recorded, Evm, Thorchain }
+    /**
+     * How a persisted [SwapRecord] is tracked:
+     * - [Recorded]: aggregator-committed swap carrying a `uuid`, tracked strictly via
+     *   `POST /v3/track { uuid, inboundTxHash? }`.
+     * - [DirectThorNode]: native direct THORChain swap (`providerId == "thorchain"` with no
+     *   commit `uuid`), tracked directly via THORNode `GET /thorchain/tx/status/{hash}`.
+     */
+    sealed class TrackTarget {
+        data class Recorded(val request: UnstoppableAPI.Request.Track) : TrackTarget()
 
-    data class TrackCall(val endpoint: Endpoint, val request: UnstoppableAPI.Request.Track)
-
-    // ChainId by blockchainTypeUid for EVM chains
-    private val evmChainIds = mapOf(
-        "ethereum" to "1",
-        "binance-smart-chain" to "56",
-        "polygon-pos" to "137",
-        "avalanche" to "43114",
-        "optimistic-ethereum" to "10",
-        "base" to "8453",
-        "arbitrum-one" to "42161",
-        "gnosis" to "100",
-    )
-
-    fun build(record: SwapRecord): TrackCall {
-        val providerApiName = apiProviderName(record.providerId)
-        // App-resolved sending address: when broadcasts are bundled/relayed, the
-        // on-chain `from` is an operator account, not the user's — the app knows better.
-        val fromAddress = SwapTrackEnrichmentResolver.provider?.fromAddress(record)
-
-        return when {
-            record.providerId == THORCHAIN_PROVIDER_ID || record.providerId == MAYA_PROVIDER_ID -> TrackCall(
-                Endpoint.Thorchain,
-                UnstoppableAPI.Request.Track(
-                    provider = providerApiName,
-                    // Use the broadcast hash when available; fall back to depositAddress for memoless swaps.
-                    inboundTxHash = record.transactionHash,
-                    depositAddress = if (record.transactionHash == null) record.depositAddress else null,
-                    fromAsset = record.fromAsset,
-                    fromAddress = fromAddress,
-                    toAsset = record.toAsset,
-                    toAddress = record.recipientAddress,
-                )
-            )
-
-            // Our recorded swaps (every u_ USwap provider — P2P, NEAR, Barter, Circle).
-            // Tracked by the record uuid alone; the server resolves the provider + all
-            // details from it, and rejects any other field. The inbound tx hash reaches
-            // the server through /v3/signed from the send path, never from here.
-            record.providerId.startsWith("u_") -> TrackCall(
-                Endpoint.Recorded,
-                UnstoppableAPI.Request.Track(uuid = record.providerSwapId)
-            )
-
-            // Native single-tx EVM swaps — stateless on-chain reader.
-            record.providerId == ONEINCH_PROVIDER_ID ||
-            record.providerId == UNISWAP_V3_PROVIDER_ID ||
-            record.providerId == PANCAKE_V3_PROVIDER_ID -> TrackCall(
-                Endpoint.Evm,
-                UnstoppableAPI.Request.Track(
-                    provider = providerApiName,
-                    hash = record.transactionHash,
-                    chainId = evmChainIds[record.tokenInBlockchainTypeUid],
-                    fromAsset = record.fromAsset,
-                    fromAddress = fromAddress,
-                    toAsset = record.toAsset,
-                    toAddress = record.recipientAddress,
-                )
-            )
-
-            else -> throw IllegalArgumentException("Unsupported provider for tracking: ${record.providerId}")
-        }
+        data class DirectThorNode(
+            val inboundTxHash: String,
+            val expectedToAddress: String?,
+            val expectedToAsset: String?,
+            val tokenInBlockchainTypeUid: String,
+            val tokenOutBlockchainTypeUid: String,
+        ) : TrackTarget()
     }
 
-    private fun apiProviderName(providerId: String): String = when (providerId) {
-        THORCHAIN_PROVIDER_ID -> "THORCHAIN"
-        MAYA_PROVIDER_ID -> "MAYACHAIN"
-        ONEINCH_PROVIDER_ID -> "ONEINCH"
-        PANCAKE_V3_PROVIDER_ID -> "PANCAKESWAP"
-        UNISWAP_V3_PROVIDER_ID -> "UNISWAP_V3"
-        else -> if (providerId.startsWith("u_")) providerId.removePrefix("u_") else providerId.uppercase()
+    /**
+     * Resolves the tracking target for [record], or `null` when the record cannot be polled
+     * (e.g., native THORChain swap before a tx hash is known, or a retired legacy stateless
+     * record such as `mayachain`/`oneinch`/`uniswap_v3`/`pancake_v3` without a v3 commit `uuid`).
+     */
+    fun build(record: SwapRecord): TrackTarget? {
+        val uuid = record.providerSwapId?.takeIf { it.isNotBlank() }
+        if (uuid != null) {
+            // Strict /v3/track schema: ONLY `uuid` and optional `inboundTxHash`.
+            return TrackTarget.Recorded(
+                UnstoppableAPI.Request.Track(
+                    uuid = uuid,
+                    inboundTxHash = record.transactionHash?.takeIf { it.isNotBlank() },
+                )
+            )
+        }
+
+        if (record.providerId == THORCHAIN_PROVIDER_ID) {
+            val hash = record.transactionHash?.takeIf { it.isNotBlank() } ?: return null
+            return TrackTarget.DirectThorNode(
+                inboundTxHash = hash,
+                expectedToAddress = record.recipientAddress,
+                expectedToAsset = record.toAsset,
+                tokenInBlockchainTypeUid = record.tokenInBlockchainTypeUid,
+                tokenOutBlockchainTypeUid = record.tokenOutBlockchainTypeUid,
+            )
+        }
+
+        // Retired stateless providers (mayachain, oneinch, uniswap_v3, pancake_v3) have no
+        // v3 commit uuid and /v3/track/thorchain + /v3/track/evm do not exist on api.thorchain.org.
+        return null
     }
 }
-

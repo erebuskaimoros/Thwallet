@@ -278,7 +278,7 @@ class CrossPayTabViewModel(
                             amountOut = amountOut,
                             slippage = IMultiSwapProvider.DEFAULT_SLIPPAGE,
                         )
-                        val sellAmount = rate.routes.orEmpty().mapNotNull { it.sellAmount }.minOrNull()
+                        val sellAmount = CrossPayManager.bestRoute(rate.routes.orEmpty())?.sellAmount
                         if (sellAmount != null) {
                             CrossPayQuoteState.Success(sellAmount)
                         } else {
@@ -336,7 +336,8 @@ class CrossPayTabViewModel(
     }
 
     private fun errorState(providerErrors: List<UnstoppableAPI.Response.ProviderError>): CrossPayQuoteState.Error {
-        val outOfRange = providerErrors.filter { it.errorCode == "amountOutOfRange" }
+        val amountRangeCodes = setOf("amountOutOfRange", "amountTooSmall", "amountTooBig")
+        val outOfRange = providerErrors.filter { it.errorCode in amountRangeCodes }
 
         outOfRange.mapNotNull { it.minimumAmount }.minOrNull()?.let {
             return CrossPayQuoteState.Error(CrossPayQuoteState.ErrorKind.BelowMinimum, it)

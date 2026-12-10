@@ -1,31 +1,50 @@
 package io.horizontalsystems.walletkit.modules.multiswap.providers
 
-import io.horizontalsystems.walletkit.core.isEvm
-import io.horizontalsystems.walletkit.core.chain.ChainRegistry
-import io.horizontalsystems.walletkit.modules.multiswap.history.AllBridgeTracker
 import io.horizontalsystems.marketkit.models.BlockchainType
+import io.horizontalsystems.marketkit.models.Token
+import io.horizontalsystems.walletkit.core.chain.ChainRegistry
+import io.horizontalsystems.walletkit.core.isEvm
+import io.horizontalsystems.walletkit.modules.multiswap.history.AllBridgeTracker
 
 object MultiSwapProviderRegistry {
-    // One instance serves both the swap screen and private send, so its token list and
-    // chain set are fetched and cached once.
-    private val nearConfidential = USwapProvider(UProvider.NearConfidential)
+    /**
+     * Sell chains whose `thorchain_deposit` transactions this app can build and sign for
+     * [UProvider.ThorChain]:
+     * - EVM (`evm_contract_call` -> router `depositWithExpiry` calldata validated locally)
+     * - Bitcoin-family UTXO (`utxo_op_return` -> local OP_RETURN deposit with DOGE P2PKH filter)
+     * - THORChain / Maya settlement chains (`cosmos_memo` -> local `MsgDeposit` / `MsgSend`,
+     *   including THORChain Secured Assets)
+     * - Tron (`unsignedTx` `kind == "tron"` -> `SendTransactionData.Tron.WithCreateTransaction`)
+     *
+     * Deliberately excludes sell chains that cannot sign a THORChain vault deposit locally:
+     * - [BlockchainType.Zcash]: THORChain publishes no `shieldedMemoAddress` (unlike Maya) and
+     *   `ZcashAdapter` cannot build transparent OP_RETURN deposits; ZEC remains supported on the
+     *   buy side (transparent/TEX destination only).
+     * - [BlockchainType.Xrp]: XRP payments carry no vault deposit memo or raw signed tx.
+     * - Other non-vault-deposit chains (`Solana`, `Ton`, `Stellar`, `Near`, `Monero`, `Zano`).
+     */
+    internal fun supportsThorChainDepositSource(token: Token): Boolean {
+        val chain = token.blockchainType
+        return chain.isEvm || chain in thorChainDepositSourceChains
+    }
+
+    private val thorChainDepositSourceChains = setOf(
+        BlockchainType.Bitcoin,
+        BlockchainType.BitcoinCash,
+        BlockchainType.Litecoin,
+        BlockchainType.Dogecoin,
+        BlockchainType.Dash,
+        BlockchainType.ECash,
+        BlockchainType.Thorchain,
+        BlockchainType.Mayachain,
+        BlockchainType.Tron,
+    )
 
     val allProviders: List<IMultiSwapProvider> = listOf(
-        // Cross-chain providers
+        // THORChain Aggregator v3 providers (13 active; THORCHAIN_MEMOLESS omitted for now).
         USwapProvider(UProvider.Near),
-        nearConfidential,
-        USwapProvider(UProvider.QuickEx),
-        USwapProvider(UProvider.LetsExchange),
-        USwapProvider(UProvider.StealthEx),
-        USwapProvider(UProvider.Exolix),
-        USwapProvider(UProvider.Cce),
-        USwapProvider(UProvider.Swapuz),
-        USwapProvider(UProvider.Lizex),
-        USwapProvider(UProvider.Bitania),
-        USwapProvider(UProvider.XSwap),
         USwapProvider(UProvider.Barter),
         USwapProvider(UProvider.Circle),
-        USwapProvider(UProvider.Pegasus),
         USwapProvider(UProvider.Jupiter),
         USwapProvider(UProvider.Lifi),
         // Axelar ITS' Stellar leg is a server-built XDR envelope (signed_transaction), so
@@ -34,41 +53,56 @@ object MultiSwapProviderRegistry {
             UProvider.AxelarIts,
             shouldIncludeSourceAddress = { it.blockchainType.isEvm || it.blockchainType == BlockchainType.Stellar },
         ),
-        // An XRP payment carries no memo, so an XRP sell can never fund a vault deposit:
-        // the vault-settled cards do not offer it.
+        USwapProvider(UProvider.ThorChain, supportsSourceToken = ::supportsThorChainDepositSource),
+        // An XRP payment carries no memo, so an XRP sell cannot fund a vault deposit locally:
+        // the vault-settled card does not offer it.
         USwapProvider(UProvider.Maya, supportsSourceToken = { it.blockchainType != BlockchainType.Xrp }),
         USwapProvider(UProvider.OneInch),
         USwapProvider(UProvider.Uniswap),
-        USwapProvider(UProvider.Stellar),
-        // Thwallet: THORChain is quoted directly from THORNode by the native provider the
-        // THORChain plugin contributes, with no wallet affiliate, instead of the USwap entry.
+        USwapProvider(UProvider.PancakeSwap),
+        USwapProvider(UProvider.StellarDex),
+        USwapProvider(UProvider.HoudiniPrivate),
     ) + ChainRegistry.all.flatMap { it.swapProviders() }
 
     /**
      * Providers no longer offered for swapping. They stay reachable by id so swaps already made
-     * with them keep resolving their type and stage layout in history, but no quote is requested
-     * from them. The THORChain-family and EVM entries are the venues the app used to quote
-     * itself before they moved behind the USwap backend; their records keep the native ids,
-     * which also pick the stateless track calls in SwapTrackRequestBuilder.
+     * with them keep resolving their type and stage layout in history, but no quote or token list
+     * is ever requested from them.
      */
-    private val retiredProviders: List<IMultiSwapProvider>
+    internal val retiredProviders: List<IMultiSwapProvider>
         get() = listOf(
             // Same-chain AllBridge swaps were one transaction; bridges were deposit and delivery.
             RetiredSwapProvider(AllBridgeTracker.PROVIDER_ID, "AllBridge", SwapProviderType.DEX) { tokenIn, tokenOut -> tokenIn == tokenOut },
+            RetiredSwapProvider(THORCHAIN_PROVIDER_ID, "THORChain", SwapProviderType.DEX, singleTransactionSwap = false),
             RetiredSwapProvider(MAYA_PROVIDER_ID, "Maya Protocol", SwapProviderType.DEX, singleTransactionSwap = false),
             RetiredSwapProvider(ONEINCH_PROVIDER_ID, "1inch", SwapProviderType.DEX, singleTransactionSwap = true),
             RetiredSwapProvider(UNISWAP_V3_PROVIDER_ID, "Uniswap V3", SwapProviderType.DEX, singleTransactionSwap = true),
             RetiredSwapProvider(PANCAKE_V3_PROVIDER_ID, "PancakeSwap V3", SwapProviderType.DEX, singleTransactionSwap = true),
+            // Retired Unstoppable USwap providers (absent from api.thorchain.org/v3).
+            RetiredSwapProvider("u_QUICKEX", "QuickEx", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_LETSEXCHANGE", "LetsExchange", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_STEALTHEX", "StealthEX", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_EXOLIX", "Exolix", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_CCE", "CCE Cash", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_SWAPUZ", "Swapuz", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_LIZEX", "Lizex", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_BITANIA", "Bitania", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_XSWAP", "XSwap", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_PEGASUS", "PegasusSwap", SwapProviderType.CEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_SOROSWAP", "Soroswap", SwapProviderType.DEX, singleTransactionSwap = true),
+            RetiredSwapProvider("u_AQUARIUS", "Aquarius", SwapProviderType.DEX, singleTransactionSwap = true),
+            RetiredSwapProvider("u_STELLARBROKER", "StellarBroker", SwapProviderType.DEX, singleTransactionSwap = true),
+            RetiredSwapProvider("u_NEAR_CONFIDENTIAL", "Near Confidential", SwapProviderType.DEX, singleTransactionSwap = false),
+            RetiredSwapProvider("u_THORCHAIN_MEMOLESS", "THORChain Memoless", SwapProviderType.DEX, singleTransactionSwap = false),
         )
 
     /**
-     * Confidential rails: the providers private send may route a same-asset transfer through.
-     * They also quote on the ordinary swap screen as members of [allProviders], where a
-     * confidential route is just one more card beside the public ones.
+     * Confidential rails eligible for exact-output Private Send (`privacy == "basic"` AND
+     * `exactOutput == true`). None of the current THORChain Aggregator v3 providers satisfy both
+     * (`HOUDINI_PRIVATE` has `exactOutput: false`), so Private Send stays gracefully disabled
+     * until a compatible exact-output private provider launches.
      */
-    val confidentialProviders: List<USwapProvider> = listOf(
-        nearConfidential,
-    )
+    val confidentialProviders: List<USwapProvider> = emptyList()
 
     private val providersById: Map<String, IMultiSwapProvider> by lazy {
         (allProviders + retiredProviders).associateBy { it.id }

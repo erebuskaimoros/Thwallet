@@ -43,7 +43,9 @@ import io.horizontalsystems.walletkit.modules.confirm.ConfirmTransactionScreen
 import io.horizontalsystems.walletkit.modules.confirm.ErrorSheet
 import io.horizontalsystems.walletkit.modules.evmfee.ButtonsGroupWithShade
 import io.horizontalsystems.walletkit.modules.evmfee.Cautions
+import io.horizontalsystems.walletkit.modules.multiswap.providers.SwapError as ProviderSwapError
 import io.horizontalsystems.walletkit.modules.multiswap.providers.SwapProviderType
+import io.horizontalsystems.walletkit.modules.multiswap.providers.UnstoppableAPI
 import io.horizontalsystems.walletkit.modules.multiswap.settings.SwapSettingsRecipientPage
 import io.horizontalsystems.walletkit.modules.multiswap.settings.SwapSettingsSlippagePage
 import io.horizontalsystems.walletkit.modules.multiswap.settings.SwapTransactionNonceSettingsPage
@@ -161,11 +163,17 @@ private fun SwapConfirmError(
             icon = painterResource(R.drawable.ic_warning_filled_24),
             iconTint = ComposeAppTheme.colors.grey,
             // A refused quote is not a failure to reach the provider: say which wallet to
-            // change, and let Copy Error carry the same thing rather than a class name.
-            text = if (error is WatchAccountException) {
-                stringResource(R.string.Hud_Text_ChangeWallet)
-            } else {
-                stringResource(R.string.SwapError_FailedToFetchQuote)
+            // change, or repeat the server's reason for an address it does not take, and let
+            // Copy Error carry the same thing rather than a class name.
+            text = when (error) {
+                is WatchAccountException -> stringResource(R.string.Hud_Text_ChangeWallet)
+                is UnstoppableAPI.PreviewAddressException ->
+                    error.message.takeIf { it.isNotBlank() } ?: stringResource(R.string.SwapError_FailedToFetchQuote)
+                is ProviderSwapError.AddressBlacklisted ->
+                    error.serverMessage?.takeIf { it.isNotBlank() }
+                        ?: stringResource(R.string.Send_Address_ErrorMessage_BlacklistDetected_Description)
+                is ProviderSwapError.TransparentZcashRequired -> stringResource(R.string.Swap_RecipientAddress_TransparentZcashRequired)
+                else -> stringResource(R.string.SwapError_FailedToFetchQuote)
             },
             button4config = ButtonConfig(
                 variant = ButtonVariant.Primary,
@@ -178,7 +186,14 @@ private fun SwapConfirmError(
                             is WatchAccountException ->
                                 Translator.getString(R.string.Hud_Text_ChangeWallet)
 
-                            else -> error.message ?: error.javaClass.simpleName
+                            is ProviderSwapError.AddressBlacklisted ->
+                                error.serverMessage?.takeIf { it.isNotBlank() }
+                                    ?: Translator.getString(R.string.Send_Address_ErrorMessage_BlacklistDetected_Description)
+
+                            is ProviderSwapError.TransparentZcashRequired ->
+                                Translator.getString(R.string.Swap_RecipientAddress_TransparentZcashRequired)
+
+                            else -> error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
                         }
                     )
                 }
@@ -243,7 +258,7 @@ private fun SwapConfirmInternal(
             viewModel.setRecipient(it.address)
         },
         buttonsSlot = {
-            if (!uiState.validQuote) {
+            if (!uiState.validQuote && !uiState.maybeSent) {
                 HSButton(
                     variant = ButtonVariant.Secondary,
                     modifier = Modifier.fillMaxWidth(),
@@ -257,7 +272,7 @@ private fun SwapConfirmInternal(
                 HSButton(
                     modifier = Modifier.fillMaxWidth(),
                     title = stringResource(if (swapAction.inProgress) R.string.Swap_Swapping else R.string.Swap),
-                    enabled = !swapAction.inProgress && !uiState.loading,
+                    enabled = !swapAction.inProgress && !uiState.loading && !uiState.maybeSent,
                     onClick = {
                         swapAction.run {
                             try {
@@ -276,6 +291,8 @@ private fun SwapConfirmInternal(
                                 // No deposit was sent; a fresh quote is already loading, so the
                                 // reason is a passing notice rather than an error sheet.
                                 HudHelper.showErrorMessage(view, t.detail ?: Translator.getString(t.failure.messageRes))
+                            } catch (expected: DepositMaybeSentException) {
+                                // The screen says so itself, in a caution that stays
                             } catch (t: Throwable) {
                                 val message = when (t) {
                                     is WatchAccountException ->
@@ -526,5 +543,6 @@ val SwapCommitFailure.messageRes: Int
     get() = when (this) {
         SwapCommitFailure.RateChanged -> R.string.SwapConfirm_CommitRateChanged
         SwapCommitFailure.RefreshRequired -> R.string.SwapConfirm_CommitRefreshRequired
+        SwapCommitFailure.AddressBlacklisted -> R.string.Send_Address_ErrorMessage_BlacklistDetected_Description
         SwapCommitFailure.Failed -> R.string.SwapConfirm_CommitFailed
     }
