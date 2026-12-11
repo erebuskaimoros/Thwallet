@@ -10,10 +10,12 @@ import io.horizontalsystems.walletkit.core.adapters.ThorchainAdapter
 import io.horizontalsystems.walletkit.core.adapters.ThorchainTransactionConverter
 import io.horizontalsystems.walletkit.core.adapters.ThorchainTransactionsAdapter
 import io.horizontalsystems.walletkit.core.chain.ChainPlugin
+import io.horizontalsystems.walletkit.core.chain.NodeError
 import io.horizontalsystems.walletkit.core.managers.RestoreSettings
 import io.horizontalsystems.walletkit.core.managers.ThorchainAccountManager
 import io.horizontalsystems.walletkit.core.managers.ThorchainKitManager
 import io.horizontalsystems.walletkit.core.managers.ThorchainRpcSourceManager
+import io.horizontalsystems.walletkit.core.managers.classifyThorchainNodeError
 import io.horizontalsystems.walletkit.core.stats.StatEvent
 import io.horizontalsystems.walletkit.core.stats.StatPage
 import io.horizontalsystems.walletkit.entities.Account
@@ -172,5 +174,7 @@ class ThorchainChainPlugin : ChainPlugin {
         listOf(AddressHandlerThorchain(Network.Mainnet, BlockchainType.Thorchain))
 
     override fun addressValidator(token: Token): EnterAddressValidator = ThorchainAddressValidator(token)
+
+    override fun classifyNodeError(error: Throwable): NodeError? = classifyThorchainNodeError(error)
 
 }

@@ -4,6 +4,7 @@ import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.marketkit.models.Token
 import io.horizontalsystems.marketkit.models.TokenQuery
 import io.horizontalsystems.marketkit.models.TokenType
+import io.horizontalsystems.thorchainkit.ThorchainKit
 import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.IAdapter
@@ -12,11 +13,13 @@ import io.horizontalsystems.walletkit.core.adapters.ThorchainAdapter
 import io.horizontalsystems.walletkit.core.adapters.ThorchainTransactionConverter
 import io.horizontalsystems.walletkit.core.adapters.ThorchainTransactionsAdapter
 import io.horizontalsystems.walletkit.core.chain.ChainPlugin
+import io.horizontalsystems.walletkit.core.chain.NodeError
 import io.horizontalsystems.walletkit.core.chain.SendChainSettings
 import io.horizontalsystems.walletkit.core.chain.SendMemoSupport
 import io.horizontalsystems.walletkit.core.managers.RestoreSettings
 import io.horizontalsystems.walletkit.core.managers.ThorchainKitManager
 import io.horizontalsystems.walletkit.core.managers.ThorchainRpcSourceManager
+import io.horizontalsystems.walletkit.core.managers.classifyThorchainNodeError
 import io.horizontalsystems.walletkit.core.stats.StatEvent
 import io.horizontalsystems.walletkit.core.stats.StatPage
 import io.horizontalsystems.walletkit.entities.Account
@@ -63,9 +66,10 @@ class CosmosChainPlugin : ChainPlugin {
         )
     }
 
-    val kitManager by lazy {
+    private val kitManagerDelegate = lazy {
         ThorchainKitManager(App.backgroundManager, rpcSourceManager, Network.CosmosMainnet)
     }
+    val kitManager by kitManagerDelegate
 
     // Cosmos Hub only supports native ATOM (TokenType.Native). Do NOT run ThorchainAccountManager
     // here: it discovers non-native bank denoms as TokenType.ThorchainAsset, which must never
@@ -78,9 +82,12 @@ class CosmosChainPlugin : ChainPlugin {
             else -> null
         }
 
-    // Cosmos Hub keeps no per-account store of its own — balances and history come from the API on
-    // demand — so there is nothing to delete when an account is removed.
-    override fun clearAccountData(accountId: String) = Unit
+    override fun clearAccountData(accountId: String) {
+        if (kitManagerDelegate.isInitialized()) {
+            kitManager.stopIfAccount(accountId)
+        }
+        ThorchainKit.clear(App.instance, Network.CosmosMainnet, accountId)
+    }
 
     override fun createTransactionsAdapter(source: TransactionSource): ITransactionsAdapter? {
         val baseToken = App.coinManager.getToken(TokenQuery(BlockchainType.Cosmos, TokenType.Native)) ?: return null
@@ -146,5 +153,7 @@ class CosmosChainPlugin : ChainPlugin {
         listOf(AddressHandlerThorchain(Network.CosmosMainnet, BlockchainType.Cosmos))
 
     override fun addressValidator(token: Token): EnterAddressValidator = ThorchainAddressValidator(token)
+
+    override fun classifyNodeError(error: Throwable): NodeError? = classifyThorchainNodeError(error)
 
 }

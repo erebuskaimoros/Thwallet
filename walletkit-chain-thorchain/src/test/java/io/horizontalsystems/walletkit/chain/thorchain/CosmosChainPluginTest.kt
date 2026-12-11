@@ -10,10 +10,14 @@ import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.AddressValidationException
 import io.horizontalsystems.thorchainkit.models.CoinTransfer
 import io.horizontalsystems.thorchainkit.models.Transaction
+import io.horizontalsystems.thorchainkit.network.BroadcastAmbiguousError
+import io.horizontalsystems.thorchainkit.network.BroadcastError
 import io.horizontalsystems.thorchainkit.network.Network
+import io.horizontalsystems.thorchainkit.transaction.TransactionSender
 import io.horizontalsystems.walletkit.core.ICoinManager
 import io.horizontalsystems.walletkit.core.adapters.ThorchainAdapter
 import io.horizontalsystems.walletkit.core.adapters.ThorchainTransactionConverter
+import io.horizontalsystems.walletkit.core.chain.NodeError
 import io.horizontalsystems.walletkit.core.managers.ThorchainRpcSourceManager
 import io.horizontalsystems.walletkit.core.managers.thorchainNetwork
 import io.horizontalsystems.walletkit.entities.Account
@@ -25,8 +29,13 @@ import io.horizontalsystems.walletkit.entities.transactionrecords.thorchain.Thor
 import io.horizontalsystems.walletkit.modules.memo.MemoVisibility
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionServiceThorchain
+import io.horizontalsystems.walletkit.modules.send.SendNodeFailover
 import io.horizontalsystems.walletkit.modules.thorchainnetwork.ThorchainNetworkPage
 import io.horizontalsystems.walletkit.modules.transactions.TransactionSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,6 +43,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.math.BigDecimal
 import java.math.BigInteger
 
@@ -275,5 +285,241 @@ class CosmosChainPluginTest {
             runBlocking { core.send() }
         }
         assertEquals(1, sendCalls)
+    }
+
+    @Test
+    fun `SendTransactionServiceThorchain clears state immediately on re-prepare and cancels stale in-flight quote`() = runBlocking {
+        val quoteA = SendTransactionData.Thorchain.Send(
+            address = "cosmos10y356csjsefu3gtqe505he6p40a8dm7kmqr0nx",
+            amount = BigDecimal("1"),
+            memo = "quote-A",
+        )
+        val quoteB = SendTransactionData.Thorchain.Send(
+            address = "cosmos19rl4cm2hmr8afy4kldpxz3fka4jguq0auqdal4",
+            amount = BigDecimal("2"),
+            memo = "quote-B",
+        )
+
+        val slowFeeStarted = CompletableDeferred<Unit>()
+        val releaseSlowFee = CompletableDeferred<BigDecimal>()
+        var callCount = 0
+        var sentMemo: String? = null
+
+        val adapter = object : SendTransactionServiceThorchain.AdapterPort {
+            override val availableBalance: BigDecimal = BigDecimal("10")
+            override val runeAvailableBalance: BigDecimal = BigDecimal("10")
+            override val fee: BigDecimal = BigDecimal("0.005")
+            override val isNativeCoin: Boolean = true
+            override fun validate(address: String) {
+                Address.fromString(address, Network.CosmosMainnet)
+            }
+
+            override suspend fun refreshFee(): BigDecimal {
+                return when (++callCount) {
+                    1 -> BigDecimal("0.005") // initial quoteA settle
+                    2 -> {
+                        slowFeeStarted.complete(Unit)
+                        releaseSlowFee.await()
+                    }
+                    else -> BigDecimal("0.006") // quoteB settle
+                }
+            }
+
+            override suspend fun send(amount: BigDecimal, address: String, memo: String?, feeAmount: BigDecimal?): String {
+                sentMemo = memo
+                return "HASH_B"
+            }
+
+            override suspend fun deposit(asset: String, amount: BigDecimal, memo: String): String =
+                throw AssertionError("deposit not supported")
+        }
+
+        val core = SendTransactionServiceThorchain.Core(adapter, BlockchainType.Cosmos)
+        // First settle cleanly on quoteA
+        val initial = core.prepare(quoteA)
+        assertTrue(initial.sendable)
+        assertTrue(core.isPreparedFor(quoteA))
+        assertEquals(quoteA, core.preparedData)
+        assertEquals(BigDecimal("0.005"), core.approvedFee)
+
+        // Start a slow silent-refresh preparation; immediately before refreshFee() resumes,
+        // preparedData, approvedFee, and sendable MUST already be cleared!
+        var clearedOnStart = false
+        val slowJob = launch(Dispatchers.Default) {
+            core.prepare(quoteA.copy(memo = "stale-refresh")) {
+                clearedOnStart = core.preparedData == null && core.approvedFee == null && !core.sendable
+            }
+        }
+        slowFeeStarted.await()
+        assertTrue("State must be cleared immediately before refreshFee suspends", clearedOnStart)
+        assertNull(core.preparedData)
+        assertNull(core.approvedFee)
+        assertFalse(core.sendable)
+        assertFalse(core.isPreparedFor(quoteA))
+
+        // Starting quoteB cancels the stale in-flight slowJob and settles cleanly on quoteB
+        val jobB = launch(Dispatchers.Default) {
+            val res = core.prepare(quoteB)
+            assertFalse(res.superseded)
+            assertTrue(res.sendable)
+        }
+        jobB.join()
+        slowJob.join()
+        assertTrue("Stale in-flight preparation job must be cancelled", slowJob.isCancelled)
+
+        assertEquals(quoteB, core.preparedData)
+        assertEquals(BigDecimal("0.006"), core.approvedFee)
+        assertTrue(core.isPreparedFor(quoteB))
+        assertFalse(core.isPreparedFor(quoteA))
+
+        val txResult = core.send()
+        assertEquals("HASH_B", txResult.txHash)
+        assertEquals("quote-B", sentMemo)
+    }
+
+    @Test
+    fun `SendTransactionServiceThorchain enforces Cosmos preview approvedFee ceiling across transfer commit rebuild`() = runBlocking {
+        var liveFee = BigDecimal("0.005")
+        var sendCalls = 0
+        var sentFee: BigDecimal? = null
+        val adapter = object : SendTransactionServiceThorchain.AdapterPort {
+            override val availableBalance: BigDecimal = BigDecimal("10")
+            override val runeAvailableBalance: BigDecimal = BigDecimal("10")
+            override val fee: BigDecimal get() = liveFee
+            override val isNativeCoin: Boolean = true
+            override fun validate(address: String) {
+                Address.fromString(address, Network.CosmosMainnet)
+            }
+            override suspend fun refreshFee(): BigDecimal = liveFee
+            override suspend fun send(amount: BigDecimal, address: String, memo: String?, feeAmount: BigDecimal?): String {
+                sendCalls++
+                sentFee = feeAmount
+                return "COMMIT_TX"
+            }
+            override suspend fun deposit(asset: String, amount: BigDecimal, memo: String): String =
+                throw AssertionError("deposit not supported")
+        }
+
+        val previewStub = SendTransactionData.Thorchain.Send(
+            address = "cosmos10y356csjsefu3gtqe505he6p40a8dm7kmqr0nx",
+            amount = BigDecimal("2"),
+            memo = "",
+        )
+        val commitReal = SendTransactionData.Thorchain.Send(
+            address = "cosmos19rl4cm2hmr8afy4kldpxz3fka4jguq0auqdal4",
+            amount = BigDecimal("2"),
+            memo = "order-99",
+        )
+
+        val previewCore = SendTransactionServiceThorchain.Core(adapter, BlockchainType.Cosmos)
+        val previewPrepared = previewCore.prepare(previewStub)
+        assertTrue(previewPrepared.sendable)
+        assertEquals(BigDecimal("0.005"), previewCore.freshMaxApprovedFee())
+
+        // 1. Live fee spikes to 0.45 ATOM before transfer commit rebuild -> MUST be rejected!
+        liveFee = BigDecimal("0.45")
+        val spikedCommitCore = SendTransactionServiceThorchain.Core(
+            adapter = adapter,
+            blockchainType = BlockchainType.Cosmos,
+            maxApprovedFee = previewCore.freshMaxApprovedFee(),
+        )
+        val spikedPrepared = spikedCommitCore.prepare(commitReal)
+        assertFalse(spikedPrepared.sendable)
+        assertTrue(SendTransactionServiceThorchain.ValidationError.FeeIncreased in spikedPrepared.errors)
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { spikedCommitCore.send() }
+        }
+        assertEquals(0, sendCalls)
+
+        // 2. Live fee stays at or below preview ceiling (0.004 <= 0.005) -> allowed and pinned!
+        liveFee = BigDecimal("0.004")
+        val okCommitCore = SendTransactionServiceThorchain.Core(
+            adapter = adapter,
+            blockchainType = BlockchainType.Cosmos,
+            maxApprovedFee = previewCore.freshMaxApprovedFee(),
+        )
+        val okPrepared = okCommitCore.prepare(commitReal)
+        assertTrue(okPrepared.sendable)
+        assertTrue(okPrepared.errors.isEmpty())
+        assertEquals("COMMIT_TX", okCommitCore.send().txHash)
+        assertEquals(1, sendCalls)
+        assertEquals(BigDecimal("0.004"), sentFee)
+
+        // Non-Cosmos (THORChain) does not carry a Cosmos fee ceiling
+        val thorPreviewCore = SendTransactionServiceThorchain.Core(adapter, BlockchainType.Thorchain)
+        assertNull(thorPreviewCore.freshMaxApprovedFee())
+    }
+
+    @Test
+    fun `ThorchainAdapter toBaseUnits enforces exact precision and rejects fractional sub-uatom digits`() {
+        assertEquals(BigInteger("1234567"), ThorchainAdapter.toBaseUnits(BigDecimal("1.234567"), 6))
+        assertEquals(BigInteger("1000000"), ThorchainAdapter.toBaseUnits(BigDecimal("1.0000000"), 6))
+        assertEquals(BigInteger.ONE, ThorchainAdapter.toBaseUnits(BigDecimal("0.000001"), 6))
+        assertEquals(BigInteger.ZERO, ThorchainAdapter.toBaseUnits(BigDecimal.ZERO, 6))
+
+        // Fractional 7-decimal ATOM amounts must be rejected instead of silently truncated
+        assertThrows(IllegalArgumentException::class.java) {
+            ThorchainAdapter.toBaseUnits(BigDecimal("1.0000001"), 6)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ThorchainAdapter.toBaseUnits(BigDecimal("0.0000005"), 6)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ThorchainAdapter.toBaseUnits(BigDecimal("-1"), 6)
+        }
+    }
+
+    @Test
+    fun `Thorchain, Mayachain, and Cosmos plugins classify PossiblyAccepted and BroadcastAmbiguousError as MaybeSent`() = runBlocking {
+        val plugins = listOf(
+            ThorchainChainPlugin(),
+            MayachainChainPlugin(),
+            CosmosChainPlugin(),
+        )
+        val expectedHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+        val ambiguous = BroadcastAmbiguousError(expectedHash, IOException("timeout"))
+        val possiblyAccepted = TransactionSender.SendError.PossiblyAccepted(expectedHash, ambiguous)
+        val wrapped = RuntimeException("send failed", possiblyAccepted)
+
+        for (plugin in plugins) {
+            assertEquals(
+                NodeError(preBroadcast = false, transactionHash = expectedHash),
+                plugin.classifyNodeError(possiblyAccepted),
+            )
+            assertEquals(
+                NodeError(preBroadcast = false, transactionHash = expectedHash),
+                plugin.classifyNodeError(ambiguous),
+            )
+            assertEquals(
+                NodeError(preBroadcast = false, transactionHash = expectedHash),
+                plugin.classifyNodeError(wrapped),
+            )
+
+            // Definitive CheckTx rejection & pre-broadcast / unrelated errors must NOT map to MaybeSent
+            assertNull(plugin.classifyNodeError(BroadcastError(5, "insufficient funds")))
+            assertNull(plugin.classifyNodeError(TransactionSender.SendError.AccountNotFound()))
+            assertNull(plugin.classifyNodeError(IOException("network error")))
+
+            // End-to-end verification through SendNodeFailover -> Outcome.MaybeSent(txHash)
+            val failover = SendNodeFailover(
+                token = atomToken,
+                classify = { plugin.classifyNodeError(it) },
+                switchNode = { null },
+                backgroundScope = CoroutineScope(Dispatchers.Unconfined),
+                switchesNode = false,
+            )
+            assertEquals(
+                SendNodeFailover.Outcome.MaybeSent(transactionHash = expectedHash, partlySent = false),
+                failover.handle(possiblyAccepted),
+            )
+            assertEquals(
+                SendNodeFailover.Outcome.MaybeSent(transactionHash = expectedHash, partlySent = false),
+                failover.handle(ambiguous),
+            )
+            assertEquals(
+                SendNodeFailover.Outcome.Unhandled,
+                failover.handle(BroadcastError(5, "insufficient funds")),
+            )
+        }
     }
 }

@@ -305,4 +305,103 @@ class ThorChainCosmosSwapTest {
         assertEquals(BigDecimal("10"), deposit.amount)
         assertEquals("order-123", deposit.memo)
     }
+
+    @Test
+    fun `Cosmos transfer route validates exact 6-decimal uatom precision, execution chain, and attachment type`() {
+        val validCosmosAddress = "cosmos10y356csjsefu3gtqe505he6p40a8dm7kmqr0nx"
+        val validThorAddress = "thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0"
+        val runeNative = Token(
+            coin = Coin("thorchain", "THORChain", "RUNE"),
+            blockchain = Blockchain(BlockchainType.Thorchain, "THORChain", null),
+            type = TokenType.Native,
+            decimals = 8,
+        )
+
+        fun transferRoute(
+            chain: String? = "GAIA",
+            depositAddress: String = validCosmosAddress,
+            attachment: UnstoppableAPI.Response.Attachment? = UnstoppableAPI.Response.Attachment("text", "order-123"),
+        ) = UnstoppableAPI.Response.Route(
+            sellAsset = "GAIA.ATOM",
+            buyAsset = "BTC.BTC",
+            expectedBuyAmount = BigDecimal("0.001"),
+            minBuyAmount = BigDecimal("0.00095"),
+            estimatedTime = null,
+            approvalSpender = null,
+            execution = UnstoppableAPI.Response.Execution(
+                method = "transfer",
+                chain = chain,
+                transactions = null,
+                approval = null,
+                depositAddress = depositAddress,
+                amount = "1.234567",
+                asset = "GAIA.ATOM",
+                attachment = attachment,
+                unsignedTx = null,
+                protocol = null,
+                inboundAddress = null,
+                memo = null,
+                delivery = null,
+            ),
+            uuid = "order-uuid",
+        )
+
+        // Exact 6-decimal uatom, matching chain ("GAIA" / "cosmoshub-4" / null), text & memo attachments succeed
+        val okText = thorProvider.getSendTransactionData(
+            atomNative,
+            BigDecimal("1.234567"),
+            transferRoute(chain = "GAIA", attachment = UnstoppableAPI.Response.Attachment("text", "order-123")),
+        ) as SendTransactionData.Thorchain.Send
+        assertEquals(validCosmosAddress, okText.address)
+        assertEquals(BigDecimal("1.234567"), okText.amount)
+        assertEquals("order-123", okText.memo)
+
+        val okMemo = thorProvider.getSendTransactionData(
+            atomNative,
+            BigDecimal("1.0000000"), // harmless trailing zero beyond 6 decimals
+            transferRoute(chain = "cosmoshub-4", attachment = UnstoppableAPI.Response.Attachment("memo", "order-456")),
+        ) as SendTransactionData.Thorchain.Send
+        assertEquals("order-456", okMemo.memo)
+
+        val okNoAttachment = thorProvider.getSendTransactionData(
+            atomNative,
+            BigDecimal("1"),
+            transferRoute(chain = null, attachment = null),
+        ) as SendTransactionData.Thorchain.Send
+        assertEquals("", okNoAttachment.memo)
+
+        // Fractional 7-decimal ATOM amounts must be rejected (never silently truncated)
+        assertThrows(IllegalArgumentException::class.java) {
+            thorProvider.getSendTransactionData(atomNative, BigDecimal("1.0000005"), transferRoute())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            thorProvider.getSendTransactionData(atomNative, BigDecimal("0.0000001"), transferRoute())
+        }
+
+        // Mismatched execution.chain on transfer route must be rejected
+        for (badChain in listOf("THOR", "MAYA", "ETH", "OSMOSIS")) {
+            assertThrows(IllegalStateException::class.java) {
+                thorProvider.getSendTransactionData(atomNative, BigDecimal("1"), transferRoute(chain = badChain))
+            }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            thorProvider.getSendTransactionData(
+                runeNative,
+                BigDecimal("1"),
+                transferRoute(chain = "GAIA", depositAddress = validThorAddress),
+            )
+        }
+
+        // Unsupported attachment types must be rejected rather than blindly copied into memo
+        for (badAttachment in listOf(
+            UnstoppableAPI.Response.Attachment("destination_tag", "12345"),
+            UnstoppableAPI.Response.Attachment("binary", "deadbeef"),
+            UnstoppableAPI.Response.Attachment("refund_tag", "abc"),
+            UnstoppableAPI.Response.Attachment("", "abc"),
+        )) {
+            assertThrows(IllegalStateException::class.java) {
+                thorProvider.getSendTransactionData(atomNative, BigDecimal("1"), transferRoute(attachment = badAttachment))
+            }
+        }
+    }
 }

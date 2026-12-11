@@ -125,7 +125,7 @@ object BackupLocalModule {
             NEAR_ADDRESS -> AccountType.NearAddress(String(data, Charsets.UTF_8))
             THORCHAIN_ADDRESS -> AccountType.ThorchainAddress(String(data, Charsets.UTF_8))
             MAYACHAIN_ADDRESS -> AccountType.MayachainAddress(String(data, Charsets.UTF_8))
-            COSMOS_ADDRESS -> AccountType.CosmosAddress(String(data, Charsets.UTF_8))
+            COSMOS_ADDRESS -> AccountType.CosmosAddress(canonicalizeCosmosAddress(String(data, Charsets.UTF_8)))
             BITCOIN_ADDRESS -> AccountType.BitcoinAddress.fromSerialized(String(data, Charsets.UTF_8))
             HD_EXTENDED_LEY -> AccountType.HdExtendedKey(Base58.encode(data))
             MONERO_WATCH_ACCOUNT -> AccountType.MoneroWatchAccount.fromSerialized(String(data, Charsets.UTF_8))
@@ -190,4 +190,96 @@ object BackupLocalModule {
 
     private fun ByteArray.toUnsignedBigInteger(): BigInteger =
         if (isEmpty()) BigInteger.ZERO else BigInteger(1, this)
+
+    private const val BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    private val BECH32_GENERATOR = intArrayOf(0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)
+
+    /**
+     * Validates and canonicalizes a Cosmos Hub watch-only address on backup restore:
+     * BIP-173 Bech32 with HRP `"cosmos"`, 20-byte payload, valid checksum, single-case only,
+     * and no surrounding/embedded whitespace. Returns canonical lowercase `"cosmos1..."`.
+     */
+    @Throws(IllegalStateException::class)
+    internal fun canonicalizeCosmosAddress(raw: String): String {
+        if (raw.length !in 8..90 || raw != raw.trim()) {
+            throw IllegalStateException("Invalid cosmos address")
+        }
+        val lowered = raw.lowercase()
+        val uppered = raw.uppercase()
+        if (raw != lowered && raw != uppered) {
+            throw IllegalStateException("Invalid cosmos address: mixed case")
+        }
+
+        val sep = lowered.lastIndexOf('1')
+        if (sep < 1 || sep > lowered.length - 7) {
+            throw IllegalStateException("Invalid cosmos address")
+        }
+
+        val hrp = lowered.substring(0, sep)
+        if (hrp != "cosmos") {
+            throw IllegalStateException("Invalid cosmos address prefix: $hrp")
+        }
+
+        val dataPart = lowered.substring(sep + 1)
+        val data5 = ByteArray(dataPart.length)
+        for (i in dataPart.indices) {
+            val value = BECH32_CHARSET.indexOf(dataPart[i])
+            if (value < 0) {
+                throw IllegalStateException("Invalid cosmos address character")
+            }
+            data5[i] = value.toByte()
+        }
+
+        if (!verifyBech32Checksum(hrp, data5)) {
+            throw IllegalStateException("Invalid cosmos address checksum")
+        }
+
+        val payload = convertBech32Bits5To8(data5.copyOfRange(0, data5.size - 6))
+            ?: throw IllegalStateException("Invalid cosmos address payload padding")
+        if (payload.size != 20) {
+            throw IllegalStateException("Invalid cosmos address payload size: ${payload.size}")
+        }
+
+        return lowered
+    }
+
+    private fun verifyBech32Checksum(hrp: String, data5: ByteArray): Boolean {
+        val values = ByteArray(hrp.length * 2 + 1 + data5.size)
+        for (i in hrp.indices) {
+            val code = hrp[i].code
+            values[i] = (code ushr 5).toByte()
+            values[i + hrp.length + 1] = (code and 31).toByte()
+        }
+        System.arraycopy(data5, 0, values, hrp.length * 2 + 1, data5.size)
+
+        var chk = 1
+        for (value in values) {
+            val b = chk ushr 25
+            chk = ((chk and 0x1ffffff) shl 5) xor (value.toInt() and 0xff)
+            for (i in 0..4) {
+                if (((b ushr i) and 1) == 1) {
+                    chk = chk xor BECH32_GENERATOR[i]
+                }
+            }
+        }
+        return chk == 1
+    }
+
+    private fun convertBech32Bits5To8(data5: ByteArray): ByteArray? {
+        var acc = 0
+        var bits = 0
+        val result = ArrayList<Byte>(20)
+        for (byte in data5) {
+            val value = byte.toInt() and 0xff
+            if ((value ushr 5) != 0) return null
+            acc = (acc shl 5) or value
+            bits += 5
+            while (bits >= 8) {
+                bits -= 8
+                result.add(((acc ushr bits) and 0xff).toByte())
+            }
+        }
+        if (bits >= 5 || ((acc shl (8 - bits)) and 0xff) != 0) return null
+        return result.toByteArray()
+    }
 }

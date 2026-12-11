@@ -28,8 +28,10 @@ import io.horizontalsystems.walletkit.modules.multiswap.providers.SwapProviderIn
 import io.horizontalsystems.walletkit.modules.multiswap.providers.SwapProviderType
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.AbstractSendTransactionService
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.FeePriority
+import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionResult
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionServiceFactory
+import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionServiceState
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionSettings
 import io.horizontalsystems.walletkit.modules.multiswap.ui.DataField
 import io.horizontalsystems.walletkit.modules.multiswap.ui.DataFieldDepositAddress
@@ -132,6 +134,10 @@ class SwapConfirmViewModel(
     // put the stand-in deposit back under a transfer about to be signed.
     @Volatile
     private var sending = false
+    // The SendTransactionData that finished setSendTransactionData() on the current on-screen
+    // sendTransactionService (cleared whenever a new quote is published or the service is replaced).
+    @Volatile
+    private var dispatchedSendData: SendTransactionData? = null
 
     // The account this confirmation was opened for. The send service is built from it and
     // keeps it, so everything below must agree with it rather than with whatever is active.
@@ -269,6 +275,7 @@ class SwapConfirmViewModel(
         val replacement = SendTransactionServiceFactory.create(tokenIn, FeePriority.Priority)
         sendTransactionServiceJob?.cancel()
         sendTransactionService.clear()
+        dispatchedSendData = null
         sendTransactionService = replacement
         sendTransactionState = replacement.stateFlow.value
         collectSendTransactionService()
@@ -430,33 +437,57 @@ class SwapConfirmViewModel(
                 // Decided before the quote is published, so the button never reads the new quote
                 // against the previous quote's caution.
                 val sendTransactionData = finalQuote.sendTransactionData
-                unpricedCaution = if (sendTransactionData == null) {
+                val newUnpricedCaution = if (sendTransactionData == null) {
                     UnpricedDeposit.caution(tokenIn, amountIn, UnpricedDeposit.availableBalance(tokenIn, null))
                 } else {
                     null
                 }
 
-                this@SwapConfirmViewModel.finalQuote = finalQuote
-                swapDefenseSystemService.setSupportsMevProtection(supportsMevProtection(finalQuote))
-                amountOut = finalQuote.amountOut
-                amountOutMin = finalQuote.amountOutMin
-                estimatedTime = finalQuote.estimatedTime
-                slippage = finalQuote.slippage
-                // The deposit target comes from the provider's server and is what the signed
-                // transaction actually pays; when it is known at this point it must be on screen
-                // next to the recipient so a compromised or spoofed provider response cannot
-                // redirect funds unseen. Transfer providers name it only with the order.
-                quoteFields = finalQuote.fields + listOfNotNull(
-                    finalQuote.depositAddress?.let { DataFieldDepositAddress(it) },
-                    finalQuote.depositMemo?.let { DataFieldDepositMemo(it) },
-                )
+                // Publish finalQuote under the same monitor as swap() and immediately invalidate
+                // stale sendability / dispatchedSendData when new SendTransactionData must be
+                // prepared, so a tap during silent refresh can never commit quote B while signing
+                // quote A's previously prepared transaction.
+                val serviceToPrepare = synchronized(this@SwapConfirmViewModel) {
+                    if (sending) return@launch
+                    unpricedCaution = newUnpricedCaution
+                    this@SwapConfirmViewModel.finalQuote = finalQuote
+                    swapDefenseSystemService.setSupportsMevProtection(supportsMevProtection(finalQuote))
+                    amountOut = finalQuote.amountOut
+                    amountOutMin = finalQuote.amountOutMin
+                    estimatedTime = finalQuote.estimatedTime
+                    slippage = finalQuote.slippage
+                    // The deposit target comes from the provider's server and is what the signed
+                    // transaction actually pays; when it is known at this point it must be on screen
+                    // next to the recipient so a compromised or spoofed provider response cannot
+                    // redirect funds unseen. Transfer providers name it only with the order.
+                    quoteFields = finalQuote.fields + listOfNotNull(
+                        finalQuote.depositAddress?.let { DataFieldDepositAddress(it) },
+                        finalQuote.depositMemo?.let { DataFieldDepositMemo(it) },
+                    )
+                    dispatchedSendData = null
+                    if (sendTransactionData != null) {
+                        loading = true
+                        sendTransactionState = sendTransactionState.copy(loading = true, sendable = false)
+                        swapDefenseSystemService.setSendable(false)
+                    }
+                    sendTransactionService
+                }
                 emitState()
 
                 fiatServiceOut.setAmount(amountOut)
                 fiatServiceOutMin.setAmount(amountOutMin)
 
                 if (sendTransactionData != null) {
-                    sendTransactionService.setSendTransactionData(sendTransactionData)
+                    serviceToPrepare.setSendTransactionData(sendTransactionData)
+                    ensureActive()
+                    synchronized(this@SwapConfirmViewModel) {
+                        if (!sending &&
+                            this@SwapConfirmViewModel.finalQuote === finalQuote &&
+                            serviceToPrepare === sendTransactionService
+                        ) {
+                            dispatchedSendData = sendTransactionData
+                        }
+                    }
                 } else {
                     // Nothing to estimate before the order names its deposit address, so the
                     // screen settles without a fee. The send service's state collector is what
@@ -499,15 +530,16 @@ class SwapConfirmViewModel(
      * loaded, and the screen only shows the reason briefly.
      */
     suspend fun swap() = withContext(Dispatchers.Default) {
-        val quote = finalQuote ?: throw IllegalStateException("No quote to commit")
-        // Read once: setRecipient() can change the field while the send is suspended, and the
-        // record and the wallet to enable must describe the swap that was actually sent.
-        val recipient = this@SwapConfirmViewModel.recipient
-
+        val quote: SwapFinalQuote
+        // Read once under the same monitor as sending = true: fetchFinalQuote() and setRecipient()
+        // cannot mutate finalQuote or recipient after swap() commits to sending this quote.
+        val recipient: Address?
         synchronized(this@SwapConfirmViewModel) {
             // Checked here and not only by the button: nothing may send this swap again
             maybeSentCaution?.let { throw DepositMaybeSentException(it.text) }
             if (sending) throw IllegalStateException("A swap is already being sent")
+            quote = finalQuote ?: throw IllegalStateException("No quote to commit")
+            recipient = this@SwapConfirmViewModel.recipient
             sending = true
         }
 
@@ -659,30 +691,21 @@ class SwapConfirmViewModel(
 
     /**
      * The service that signs the committed quote. The on-screen one when the transaction is the
-     * previewed one. A transfer provider's deposit is only named by the order, so its transaction
-     * is rebuilt now: the on-screen service takes it when it reflects new data as soon as it is
-     * set, otherwise a fresh instance does, so no state built for the stand-in can be signed. The
-     * fee choices carry over; the estimate is redone for the real destination.
+     * previewed one and the on-screen service has already settled on that exact data. Otherwise
+     * (transfer provider deposit named at commit, or a swap tapped mid-silent-refresh before the
+     * new quote's data finished preparing), the transaction is prepared and settled strictly on
+     * the committed data so an earlier quote's transaction can never be signed.
      */
     private suspend fun sendServiceFor(quote: SwapFinalQuote, commitment: SwapCommitment): AbstractSendTransactionService {
         val data = commitment.quote.sendTransactionData
             ?: throw IllegalStateException("The order names no deposit to send")
-        if (data == quote.sendTransactionData) return sendTransactionService
-
-        val service = sendTransactionService.fresh()?.also { it.start(viewModelScope) } ?: sendTransactionService
-        try {
-            service.setSendTransactionData(data)
-            val state = service.awaitSettled()
-            if (!state.sendable) {
-                // A caution's text can be blank while its title carries the reason.
-                val caution = state.cautions.firstOrNull { it.type == CautionViewItem.Type.Error }
-                throw DepositNotSendableException(caution?.text?.ifBlank { null } ?: caution?.title ?: "Deposit cannot be sent")
-            }
-            return service
-        } catch (e: Throwable) {
-            if (service !== sendTransactionService) service.clear()
-            throw e
-        }
+        return resolveSendService(
+            onScreenService = sendTransactionService,
+            previewedData = quote.sendTransactionData,
+            committedData = data,
+            dispatchedData = dispatchedSendData,
+            startFresh = { it.start(viewModelScope) },
+        )
     }
 
     // Only a chain that is moved to another node has something to say while it checks
@@ -774,6 +797,84 @@ class SwapConfirmViewModel(
     }
 
     companion object {
+        internal interface SendServicePort<S> {
+            fun isPreparedFor(service: S, data: SendTransactionData): Boolean
+            suspend fun setSendTransactionData(service: S, data: SendTransactionData)
+            suspend fun awaitSettled(service: S): SendTransactionServiceState
+            fun fresh(service: S): S?
+            fun start(service: S)
+            fun clear(service: S)
+        }
+
+        internal suspend fun resolveSendService(
+            onScreenService: AbstractSendTransactionService,
+            previewedData: SendTransactionData?,
+            committedData: SendTransactionData,
+            dispatchedData: SendTransactionData?,
+            startFresh: (AbstractSendTransactionService) -> Unit,
+        ): AbstractSendTransactionService = resolveSendService(
+            onScreenService = onScreenService,
+            previewedData = previewedData,
+            committedData = committedData,
+            dispatchedData = dispatchedData,
+            port = object : SendServicePort<AbstractSendTransactionService> {
+                override fun isPreparedFor(service: AbstractSendTransactionService, data: SendTransactionData): Boolean =
+                    service.isPreparedFor(data)
+
+                override suspend fun setSendTransactionData(service: AbstractSendTransactionService, data: SendTransactionData) =
+                    service.setSendTransactionData(data)
+
+                override suspend fun awaitSettled(service: AbstractSendTransactionService): SendTransactionServiceState =
+                    service.awaitSettled()
+
+                override fun fresh(service: AbstractSendTransactionService): AbstractSendTransactionService? =
+                    service.fresh()
+
+                override fun start(service: AbstractSendTransactionService) = startFresh(service)
+                override fun clear(service: AbstractSendTransactionService) = service.clear()
+            },
+        )
+
+        internal suspend fun <S> resolveSendService(
+            onScreenService: S,
+            previewedData: SendTransactionData?,
+            committedData: SendTransactionData,
+            dispatchedData: SendTransactionData?,
+            port: SendServicePort<S>,
+        ): S {
+            if (committedData == previewedData &&
+                dispatchedData == committedData &&
+                port.isPreparedFor(onScreenService, committedData)
+            ) {
+                val state = port.awaitSettled(onScreenService)
+                if (port.isPreparedFor(onScreenService, committedData)) {
+                    if (!state.sendable) {
+                        throw notSendableException(state)
+                    }
+                    return onScreenService
+                }
+            }
+
+            val service = port.fresh(onScreenService)?.also { port.start(it) } ?: onScreenService
+            try {
+                port.setSendTransactionData(service, committedData)
+                val state = port.awaitSettled(service)
+                if (!port.isPreparedFor(service, committedData) || !state.sendable) {
+                    throw notSendableException(state)
+                }
+                return service
+            } catch (e: Throwable) {
+                if (service !== onScreenService) port.clear(service)
+                throw e
+            }
+        }
+
+        private fun notSendableException(state: SendTransactionServiceState): DepositNotSendableException {
+            // A caution's text can be blank while its title carries the reason.
+            val caution = state.cautions.firstOrNull { it.type == CautionViewItem.Type.Error }
+            return DepositNotSendableException(caution?.text?.ifBlank { null } ?: caution?.title ?: "Deposit cannot be sent")
+        }
+
         fun init(
             quote: SwapProviderQuote,
             initialRecipient: Address? = null,

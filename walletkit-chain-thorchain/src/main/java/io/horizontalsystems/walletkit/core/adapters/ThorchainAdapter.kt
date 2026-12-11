@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
+import java.math.BigInteger
 
 class ThorchainAdapter(
     thorchainKitWrapper: ThorchainKitWrapper,
@@ -154,18 +155,18 @@ class ThorchainAdapter(
     ): String {
         return thorchainKit.send(
             to = Address.fromString(address, thorchainKit.network),
-            amount = amount.movePointRight(thorchainKit.decimals).toBigInteger(),
+            amount = toBaseUnits(amount, thorchainKit.decimals),
             denom = denom,
             memo = memo,
             signer = signer,
-            feeAmount = feeAmount?.movePointRight(thorchainKit.decimals)?.toBigInteger()
+            feeAmount = feeAmount?.let { toBaseUnits(it, thorchainKit.decimals) }
         )
     }
 
     suspend fun deposit(asset: String, amount: BigDecimal, memo: String): String {
         return thorchainKit.deposit(
             asset = Asset.fromString(asset),
-            amount = amount.movePointRight(thorchainKit.decimals).toBigInteger(),
+            amount = toBaseUnits(amount, thorchainKit.decimals),
             memo = memo,
             signer = signer
         )
@@ -176,6 +177,18 @@ class ThorchainAdapter(
             Network.CosmosMainnet -> BigDecimal("0.005")
             Network.MayaMainnet -> BigDecimal("0.2")
             else -> BigDecimal("0.02")
+        }
+
+        internal fun toBaseUnits(amount: BigDecimal, decimals: Int): BigInteger {
+            require(amount.signum() >= 0) { "Amount must not be negative: $amount" }
+            return try {
+                amount.movePointRight(decimals).stripTrailingZeros().toBigIntegerExact()
+            } catch (error: ArithmeticException) {
+                throw IllegalArgumentException(
+                    "Amount $amount exceeds $decimals decimal places and would lose precision",
+                    error,
+                )
+            }
         }
     }
 }

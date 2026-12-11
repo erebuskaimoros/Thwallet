@@ -118,6 +118,14 @@ class ThorchainKitManager(
         }
     }
 
+    @Synchronized
+    fun stopIfAccount(accountId: String) {
+        if (currentAccount?.id == accountId) {
+            useCount = 0
+            stop()
+        }
+    }
+
     private fun handleUpdateNetwork() {
         stop()
         _kitStoppedFlow.tryEmit(Unit)

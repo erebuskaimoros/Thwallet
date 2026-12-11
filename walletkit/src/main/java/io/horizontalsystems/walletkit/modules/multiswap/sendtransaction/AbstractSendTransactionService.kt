@@ -51,6 +51,21 @@ abstract class AbstractSendTransactionService(val hasSettings: Boolean, val hasN
     abstract suspend fun setSendTransactionData(data: SendTransactionData)
 
     /**
+     * The [SendTransactionData] this service last settled on, or null when not tracked or not yet
+     * settled. Services with asynchronous preparation override this alongside [isPreparedFor].
+     */
+    open val preparedTransactionData: SendTransactionData?
+        get() = null
+
+    /**
+     * Whether this service has settled on [data] and is ready to sign that exact transaction.
+     * Defaults to true for services that do not track prepared data individually; services with
+     * asynchronous preparation (such as Thorchain/Cosmos) override this so callers can reject
+     * mismatched or in-flight preparations.
+     */
+    open fun isPreparedFor(data: SendTransactionData): Boolean = true
+
+    /**
      * A new, unstarted service for the same token that starts from this one's fee choices, for a
      * deposit whose destination is only known right before signing (a swap provider's deposit
      * address arrives with the order, after the confirmation screen estimated against a stand-in).

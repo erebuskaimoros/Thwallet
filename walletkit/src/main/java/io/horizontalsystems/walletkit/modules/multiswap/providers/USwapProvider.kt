@@ -1231,7 +1231,21 @@ class USwapProvider(
                     else -> null
                 }
 
+                try {
+                    amountIn.movePointRight(tokenIn.decimals).stripTrailingZeros().toBigIntegerExact()
+                } catch (e: ArithmeticException) {
+                    throw IllegalArgumentException(
+                        "Deposit amount $amountIn exceeds ${tokenIn.decimals} decimal places for ${tokenIn.coin.code}",
+                        e,
+                    )
+                }
+
                 if (execution.method == "transfer") {
+                    val executionChain = execution.chain?.takeIf { it.isNotBlank() }
+                    if (executionChain != null && executionChainBlockchainType(executionChain) != blockchainType) {
+                        throw IllegalStateException("Transfer execution chain $executionChain does not match $blockchainType")
+                    }
+
                     // A deposit to a provider's own address, as every other chain builds it.
                     // Deliverable here: the bank memo is a plain, publicly readable field.
                     val depositAddress = execution.depositAddress
@@ -1242,6 +1256,11 @@ class USwapProvider(
                             expectedPrefix = expectedAddressPrefix,
                             label = "Deposit address",
                         )
+                    }
+                    execution.attachment?.let { attachment ->
+                        if (attachment.type != "text" && attachment.type != "memo") {
+                            throw IllegalStateException("$blockchainType cannot deliver a `${attachment.type}` attachment")
+                        }
                     }
                     return SendTransactionData.Thorchain.Send(
                         address = depositAddress,

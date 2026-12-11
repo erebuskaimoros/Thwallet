@@ -163,9 +163,9 @@ and broadcasting.
 Cosmos Hub (`cosmoshub-4`, native `ATOM` / `uatom`, 6 decimals) is implemented
 with cross-platform parity on both Android and iOS by extending the forked
 Cosmos-SDK kits (`erebuskaimoros/thorchain-kit-android` pinned at
-`0152067f3ff11c403bf2cc880ea742f21278e13e`, and
+`5ba4d5a32c1e1cfa4f6eec8411a2e0b28f82411a`, and
 `erebuskaimoros/ThorChainKit.Swift` pinned at
-`7cadf18c6042381497bc0407aa9a2fdb65e832b0`) alongside `BlockchainType.Cosmos`
+`5d9bbc79ccd6916f549376d148d907d0a941094c`) alongside `BlockchainType.Cosmos`
 (persisted UID `cosmos`, native query `cosmos|native`, watch account
 `cosmos_address`) in the forked `market-kit-android` (`9ef0357d62a9a54c2f945f873529dc6202137274`)
 and `MarketKit.Swift` (`a91a596dd09930d3b3aa61b881d3734bb3d51247`).
