@@ -41,6 +41,7 @@ class SelectBlockchainsViewModel(
             is AccountType.NearAddress,
             is AccountType.ThorchainAddress,
             is AccountType.MayachainAddress,
+            is AccountType.CosmosAddress,
             is AccountType.Mnemonic,
             is AccountType.MoneroMnemonic,
             is AccountType.EvmPrivateKey,

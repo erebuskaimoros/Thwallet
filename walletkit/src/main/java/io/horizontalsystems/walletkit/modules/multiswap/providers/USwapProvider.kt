@@ -316,9 +316,10 @@ class USwapProvider(
                 }
 
                 BlockchainType.Thorchain,
-                BlockchainType.Mayachain -> {
+                BlockchainType.Mayachain,
+                BlockchainType.Cosmos -> {
                     // No address on these chains: the identifier is the asset notation itself
-                    // (THOR.RUNE, THOR.RUJI, BTC-BTC, MAYA.CACAO), which the chain's plugin
+                    // (THOR.RUNE, THOR.RUJI, BTC-BTC, MAYA.CACAO, GAIA.ATOM), which the chain's plugin
                     // resolves to the bank denom the token is keyed on.
                     ChainRegistry[blockchainType]?.swapAssetTokenType(token.identifier)?.let { tokenType ->
                         App.marketKit.token(TokenQuery(blockchainType, tokenType))?.let {
@@ -1221,29 +1222,60 @@ class USwapProvider(
             }
 
             BlockchainType.Thorchain,
-            BlockchainType.Mayachain -> {
+            BlockchainType.Mayachain,
+            BlockchainType.Cosmos -> {
+                val expectedAddressPrefix = when (blockchainType) {
+                    BlockchainType.Cosmos -> "cosmos"
+                    BlockchainType.Thorchain -> "thor"
+                    BlockchainType.Mayachain -> "maya"
+                    else -> null
+                }
+
                 if (execution.method == "transfer") {
                     // A deposit to a provider's own address, as every other chain builds it.
                     // Deliverable here: the bank memo is a plain, publicly readable field.
+                    val depositAddress = execution.depositAddress
+                        ?: throw IllegalStateException("No deposit address")
+                    if (expectedAddressPrefix != null) {
+                        ThorChainDepositRoute.requireBech32Prefix(
+                            rawAddress = depositAddress,
+                            expectedPrefix = expectedAddressPrefix,
+                            label = "Deposit address",
+                        )
+                    }
                     return SendTransactionData.Thorchain.Send(
-                        address = execution.depositAddress ?: throw IllegalStateException("No deposit address"),
+                        address = depositAddress,
                         amount = amountIn,
                         memo = resolvedDeliverableMemo(execution, blockchainType).orEmpty(),
                     )
                 }
 
-                return when (val transfer = ThorChainDepositRoute.settlementTransfer(execution)) {
+                // Cosmos Hub only supports bank MsgSend to a THORChain inbound vault with memo,
+                // never MsgDeposit without an inboundAddress.
+                val allowMsgDeposit = blockchainType != BlockchainType.Cosmos
+                return when (
+                    val transfer = ThorChainDepositRoute.settlementTransfer(
+                        execution = execution,
+                        allowMsgDeposit = allowMsgDeposit,
+                        expectedAddressPrefix = expectedAddressPrefix,
+                    )
+                ) {
                     is ThorChainDepositRoute.SettlementTransfer.Send -> SendTransactionData.Thorchain.Send(
                         address = transfer.inboundAddress,
                         amount = amountIn,
                         memo = transfer.memo,
                     )
 
-                    is ThorChainDepositRoute.SettlementTransfer.Deposit -> SendTransactionData.Thorchain.Deposit(
-                        asset = assetsMap[tokenIn] ?: throw IllegalStateException("No identifier for tokenIn"),
-                        amount = amountIn,
-                        memo = transfer.memo,
-                    )
+                    is ThorChainDepositRoute.SettlementTransfer.Deposit -> {
+                        check(blockchainType != BlockchainType.Cosmos) {
+                            "MsgDeposit is not supported on Cosmos Hub"
+                        }
+                        SendTransactionData.Thorchain.Deposit(
+                            asset = assetsMap[tokenIn] ?: throw IllegalStateException("No identifier for tokenIn"),
+                            amount = amountIn,
+                            memo = transfer.memo,
+                        )
+                    }
                 }
             }
 
@@ -1897,6 +1929,7 @@ class USwapProvider(
             "NEAR" to BlockchainType.Near,
             "THOR" to BlockchainType.Thorchain,
             "MAYA" to BlockchainType.Mayachain,
+            "GAIA" to BlockchainType.Cosmos,
         )
 
         // The server's chain identifiers (used in /v3/tokens `chainId` and /v3/providers `supportedChainIds`).
@@ -1933,6 +1966,7 @@ class USwapProvider(
             "999" to EvmNetworkCatalog.hyperEvm,
             "thorchain-1" to BlockchainType.Thorchain,
             "mayachain-mainnet-v1" to BlockchainType.Mayachain,
+            "cosmoshub-4" to BlockchainType.Cosmos,
         )
 
         // Wrapped-SOL mint — the JUPITER server adapter reads it as native SOL.

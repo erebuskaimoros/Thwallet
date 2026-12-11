@@ -147,6 +147,9 @@ val TokenQuery.isSupported: Boolean
         BlockchainType.Mayachain -> {
             tokenType is TokenType.Native
         }
+        BlockchainType.Cosmos -> {
+            tokenType is TokenType.Native
+        }
         BlockchainType.Monero -> {
             tokenType is TokenType.Native
         }
@@ -190,6 +193,7 @@ val Blockchain.description: String
         BlockchainType.Near -> "NEAR, NEP-141 tokens"
         BlockchainType.Thorchain -> "RUNE, THORChain assets"
         BlockchainType.Mayachain -> "CACAO, MayaChain assets"
+        BlockchainType.Cosmos -> "ATOM"
         BlockchainType.Monero -> "XMR"
         BlockchainType.Zano -> "ZANO"
         else -> ""
@@ -253,6 +257,7 @@ private val blockchainOrderMap: Map<BlockchainType, Int> by lazy {
         BlockchainType.Near,
         BlockchainType.Thorchain,
         BlockchainType.Mayachain,
+        BlockchainType.Cosmos,
         BlockchainType.Dash,
         BlockchainType.Dogecoin,
         BlockchainType.Litecoin,
@@ -340,6 +345,7 @@ val BlockchainType.title: String
     BlockchainType.Near -> "NEAR"
     BlockchainType.Thorchain -> "THORChain"
     BlockchainType.Mayachain -> "MayaChain"
+    BlockchainType.Cosmos -> "Cosmos Hub"
     BlockchainType.Monero -> "Monero"
     BlockchainType.Zano -> "Zano"
     is BlockchainType.Unsupported -> this.uid
@@ -448,6 +454,7 @@ val BlockchainType.isEvm: Boolean
         BlockchainType.Near,
         BlockchainType.Thorchain,
         BlockchainType.Mayachain,
+        BlockchainType.Cosmos,
         BlockchainType.Ton,
         BlockchainType.Tron,
         is BlockchainType.Unsupported,
@@ -490,6 +497,7 @@ fun BlockchainType.supports(accountType: AccountType): Boolean {
                 BlockchainType.Near,
                 BlockchainType.Thorchain,
                 BlockchainType.Mayachain,
+                BlockchainType.Cosmos,
                 BlockchainType.Ton,
                 BlockchainType.Tron,
                 BlockchainType.Zcash,
@@ -572,6 +580,9 @@ fun BlockchainType.supports(accountType: AccountType): Boolean {
 
         is AccountType.MayachainAddress ->
             this == BlockchainType.Mayachain
+
+        is AccountType.CosmosAddress ->
+            this == BlockchainType.Cosmos
 
         is AccountType.MoneroWatchAccount ->
             this == BlockchainType.Monero
@@ -712,7 +723,7 @@ val TokenType.AddressType.bitcoinCashCoinType: BitcoinCashCoinType
     }
 
 private val noBadgeCoinCodes by lazy {
-    listOf("AVAX", "XLM", "DASH", "DOGE", "ZEC", "XMR", "XEC", "POL", "SOL", "XDAI", "FTM", "RUNE", "CACAO", "XRP", "ZANO", "NEAR")
+    listOf("AVAX", "XLM", "DASH", "DOGE", "ZEC", "XMR", "XEC", "POL", "SOL", "XDAI", "FTM", "RUNE", "CACAO", "ATOM", "XRP", "ZANO", "NEAR")
 }
 
 val Token.coinCodeWithNetwork: String

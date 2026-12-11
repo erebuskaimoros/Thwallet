@@ -6,11 +6,15 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.horizontalsystems.marketkit.models.BlockchainType
+import io.horizontalsystems.walletkit.core.title
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
-class ThorchainNetworkViewModel(private val service: ThorchainNetworkService) : ViewModel() {
+class ThorchainNetworkViewModel(
+    private val service: ThorchainNetworkService,
+    val blockchainType: BlockchainType = BlockchainType.Thorchain,
+) : ViewModel() {
 
     var closeScreen by mutableStateOf(false)
         private set
@@ -18,8 +22,7 @@ class ThorchainNetworkViewModel(private val service: ThorchainNetworkService) : 
     var viewItems by mutableStateOf<List<ViewItem>>(listOf())
         private set
 
-    val title: String = "THORChain"
-    val blockchainType = BlockchainType.Thorchain
+    val title: String = blockchainType.title
 
     init {
         viewModelScope.launch {

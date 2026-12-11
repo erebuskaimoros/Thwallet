@@ -112,6 +112,7 @@ class TransactionRecordRepository(
                 BlockchainType.Near,
                 BlockchainType.Thorchain,
                 BlockchainType.Mayachain,
+                BlockchainType.Cosmos,
                 BlockchainType.Monero,
                 BlockchainType.Zano,
                 BlockchainType.Ton -> {

@@ -66,11 +66,10 @@ while its HYPE coin uses `hyperliquid`; Sei EVM retains MarketKit's current
 because enabled-wallet and backup records embed it in `TokenQuery.id`.
 
 MarketKit is no longer entirely upstream. The build pins the Thwallet-owned
-MarketKit fork at `c75877481160058920ce0c5cb82dcadeea60e32d` (upstream `73387dd`
-plus one commit); that fork adds only first-class Dogecoin metadata. The EVM
-catalog and its data
-normalization remain a local Thwallet overlay rather than MarketKit fork
-changes.
+MarketKit fork at `9ef0357d62a9a54c2f945f873529dc6202137274` (adding
+first-class Dogecoin and Cosmos Hub metadata/decimals normalization, plus
+`X-API-Key` header support). The EVM catalog and its data normalization remain
+a local Thwallet overlay rather than MarketKit fork changes.
 
 EthereumKit's chain model is a closed enum used by signing and transaction
 assembly, so the build pins the Thwallet-owned `ethereum-kit-android` fork at
@@ -158,6 +157,52 @@ exercise adversarial reorg behavior; run Android instrumentation coverage;
 establish reproducible builds; and obtain an independent security review of
 derivation, parsing, consensus validation, transaction construction, signing,
 and broadcasting.
+
+## Native Cosmos Hub (GAIA / ATOM) implementation
+
+Cosmos Hub (`cosmoshub-4`, native `ATOM` / `uatom`, 6 decimals) is implemented
+with cross-platform parity on both Android and iOS by extending the forked
+Cosmos-SDK kits (`erebuskaimoros/thorchain-kit-android` pinned at
+`0152067f3ff11c403bf2cc880ea742f21278e13e`, and
+`erebuskaimoros/ThorChainKit.Swift` pinned at
+`7cadf18c6042381497bc0407aa9a2fdb65e832b0`) alongside `BlockchainType.Cosmos`
+(persisted UID `cosmos`, native query `cosmos|native`, watch account
+`cosmos_address`) in the forked `market-kit-android` (`9ef0357d62a9a54c2f945f873529dc6202137274`)
+and `MarketKit.Swift` (`a91a596dd09930d3b3aa61b881d3734bb3d51247`).
+
+- **Derivation, addressing & endpoints:** BIP-44 coin type `118` at
+  `m/44'/118'/0'/0/0`, canonical lowercase `cosmos` Bech32 HRP (golden vector
+  `"abandon ... about"` → `cosmos19rl4cm2hmr8afy4kldpxz3fka4jguq0auqdal4`),
+  pinned `chainId = "cosmoshub-4"` (verified on block/probe reads and never
+  sourced from an untrusted node), and 4 live-verified public `cosmoshub-4`
+  REST/RPC providers (`PublicNode`, `Polkachu`, `Keplr`, `LavenderFive`) with
+  Mintscan tx explorer links (`https://www.mintscan.io/cosmos/tx/<hash>`).
+  Native `ATOM` only; IBC/factory denoms are never auto-enabled as
+  `ThorchainAsset`.
+- **Signing, fee pinning & security hardening:** Standard
+  `/cosmos.bank.v1beta1.MsgSend` protobuf with canonical Bech32 string
+  addresses, `gas_limit = 200_000`, and `AuthInfo.fee.amount` in `uatom`.
+  `MsgDeposit` is rejected across every kit and app layer. Dynamic fees query
+  `/feemarket/v1/gas_prices` (`ceil(price * 1.5 * 200_000)` with floor
+  `1_500 uatom`, default fallback `5_000 uatom`, and hard ceiling
+  `500_000 uatom` where absurd/higher gas prices are rejected to trigger
+  failover/fallback instead of clamping to `0.5 ATOM`). Both platforms pin the
+  displayed confirmation fee through signing so a dynamic fee spike cannot be
+  silently overpaid. Account parsing allowlists only `BaseAccount` and the 5
+  standard Cosmos SDK vesting types with strict canonical unsigned integers and
+  exact address verification; history uses Cosmos LCD `/cosmos/tx/v1beta1/txs`
+  (`transfer.recipient` + `message.sender`) with independent per-direction
+  pagination, HTTP 429/malformed failover, Bech32 query validation, and
+  `epoch > 0` timestamp checks.
+- **THORChain swaps (`GAIA.ATOM`):** Both buy and sell sides are active on
+  `THORCHAIN` (excluded from `MAYACHAIN` and `THORCHAIN_MEMOLESS`). Sells route
+  through `delivery.kind == "cosmos_memo"` with strict canonical `cosmos1...`
+  `inboundAddress` + `execution.chain` validation into `/cosmos.bank.v1beta1.MsgSend`
+  with the swap memo in `TxBody.memo` (250-byte public memo limit). Transfer
+  routes (`NEAR` / `HOUDINI_PRIVATE`) are also supported via strict `cosmos1...`
+  deposit validation. With `GAIA` added, Thwallet now supports all 13 external
+  THORChain chains plus native `THOR` (`RUNE` + secured assets) and `XMR` on
+  both Android and iOS.
 
 ## THORChain Swap API v3 migration
 

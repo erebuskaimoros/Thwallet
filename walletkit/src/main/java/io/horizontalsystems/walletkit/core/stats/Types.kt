@@ -32,6 +32,7 @@ enum class StatPage(val key: String) {
     BlockchainSettingsEvmAdd("blockchain_settings_evm_add"),
     BlockchainSettingsSolana("blockchain_settings_sol"),
     BlockchainSettingsThorchain("blockchain_settings_thorchain"),
+    BlockchainSettingsCosmos("blockchain_settings_cosmos"),
     BlockchainSettingsXrp("blockchain_settings_xrp"),
     BlockchainSettingsNear("blockchain_settings_near"),
     BlockchainSettingsCryptoNote("blockchain_settings_cryptonote"),

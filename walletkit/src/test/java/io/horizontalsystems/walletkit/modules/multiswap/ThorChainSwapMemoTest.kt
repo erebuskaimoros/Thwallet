@@ -64,6 +64,7 @@ class ThorChainSwapMemoTest {
         // BIP-173: the all-uppercase form is the same address.
         ThorChainSwapMemo.requireDestination("=:BTC.BTC:${recipient.uppercase()}:0/1/0", recipient, BlockchainType.Bitcoin)
         ThorChainSwapMemo.requireDestination("=:THOR.RUNE:THOR1GM00VWSFCP48ENM4UV9E5DHM37JTD0YE27WRX0:0/1/0", "thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0", BlockchainType.Thorchain)
+        ThorChainSwapMemo.requireDestination("=:GAIA.ATOM:COSMOS19RL4CM2HMR8AFY4KLDPXZ3FKA4JGUQ0AUQDAL4:0/1/0", "cosmos19rl4cm2hmr8afy4kldpxz3fka4jguq0auqdal4", BlockchainType.Cosmos)
     }
 
     @Test

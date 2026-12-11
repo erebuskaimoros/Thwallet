@@ -97,6 +97,12 @@ class WatchAddressService(
                     }
                 }
 
+                is AccountType.CosmosAddress -> {
+                    if (BlockchainType.Cosmos.supports(accountType)) {
+                        add(TokenQuery(BlockchainType.Cosmos, TokenType.Native))
+                    }
+                }
+
                 is AccountType.HdExtendedKey -> {
                     if (BlockchainType.Bitcoin.supports(accountType)) {
                         accountType.hdExtendedKey.purposes.forEach { purpose ->

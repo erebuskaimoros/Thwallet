@@ -125,6 +125,7 @@ class ManageAccountViewModel(
             is AccountType.NearAddress -> listOf()
             is AccountType.ThorchainAddress -> listOf()
             is AccountType.MayachainAddress -> listOf()
+            is AccountType.CosmosAddress -> listOf()
             is AccountType.BitcoinAddress -> listOf()
             is AccountType.HdExtendedKey -> {
                 if (account.type.hdExtendedKey.isPublic) {

@@ -60,13 +60,14 @@ val BlockchainType.memoDelivery: MemoDelivery
         BlockchainType.Dash,
             -> MemoDelivery.OnChainPublic
 
-        // A TON comment, a Stellar text memo and a THORChain/Maya memo are all plainly
+        // A TON comment, a Stellar text memo and a THORChain/Maya/Cosmos memo are all plainly
         // readable on-chain.
         BlockchainType.Ton,
         BlockchainType.Stellar,
         BlockchainType.Xrp,
         BlockchainType.Thorchain,
         BlockchainType.Mayachain,
+        BlockchainType.Cosmos,
             -> MemoDelivery.OnChainPublic
 
         // Shielded memos are encrypted to the recipient; transparent addresses carry no memo.

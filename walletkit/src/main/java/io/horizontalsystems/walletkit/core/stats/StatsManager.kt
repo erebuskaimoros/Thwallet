@@ -292,6 +292,10 @@ val AccountType.statAccountType: String
             "mayachain_address"
         }
 
+        is AccountType.CosmosAddress -> {
+            "cosmos_address"
+        }
+
         is AccountType.TronAddress -> {
             "tron_address"
         }

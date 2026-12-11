@@ -94,6 +94,7 @@ object PrivateSendDepositBuilder {
 
             BlockchainType.Thorchain,
             BlockchainType.Mayachain,
+            BlockchainType.Cosmos,
                 -> SendTransactionData.Thorchain.Send(
                 address = address,
                 amount = amount,

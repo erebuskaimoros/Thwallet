@@ -79,10 +79,10 @@ bitcoinKit = "a3db60f4ff09d06929f7b32bebfae3a37b5f5529"
 hdWalletKit = "a74b51f3"
 ethereumKit = "8048cb1569fd89bd7c84123b10c4c08d6ba3cbeb"
 feeRateKit = "393cc14"
-marketKit = "c75877481160058920ce0c5cb82dcadeea60e32d"
+marketKit = "9ef0357d62a9a54c2f945f873529dc6202137274"
 solanaKit = "d5a3b0f"
 tronKit = "4033245"
-thorchainKit = "568a089"
+thorchainKit = "0152067f3ff11c403bf2cc880ea742f21278e13e"
 zcashSdk = "6.0.0"
 
 # Binance
@@ -249,7 +249,7 @@ kit-fee-rate = { module = "com.github.horizontalsystems:blockchain-fee-rate-kit-
 kit-market = { module = "com.github.erebuskaimoros:market-kit-android", version.ref = "marketKit" }
 kit-solana = { module = "com.github.horizontalsystems:solana-kit-android", version.ref = "solanaKit" }
 kit-tron = { module = "com.github.horizontalsystems:tron-kit-android", version.ref = "tronKit" }
-kit-thorchain = { module = "com.github.horizontalsystems:thorchain-kit-android", version.ref = "thorchainKit" }
+kit-thorchain = { module = "com.github.erebuskaimoros:thorchain-kit-android", version.ref = "thorchainKit" }
 zcash-android-sdk = { module = "com.zodl.android:zcash-android-sdk", version.ref = "zcashSdk" }
 # rust backend of the sdk (transitive implementation dep) — needed at compile time for
 # synchronizer-free address validation (RustBackend.isValid*Addr)

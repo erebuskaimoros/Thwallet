@@ -11,8 +11,8 @@ import java.net.URL
 
 data class ThorchainRpcSource(val name: String, val url: String)
 
-// One class, two chains: App.kt creates a Thorchain instance and a Maya instance, each with its
-// own blockchainType + provider list. Selection is keyed by blockchainType.uid, so the two never
+// One class, three chains: THORChain, MayaChain, and Cosmos Hub each get their own
+// blockchainType + provider list. Selection is keyed by blockchainType.uid, so they never
 // collide in storage.
 class ThorchainRpcSourceManager(
     private val blockchainSettingsStorage: BlockchainSettingsStorage,
@@ -74,6 +74,13 @@ class ThorchainRpcSourceManager(
 
         val mayachainSources = listOf(
             ThorchainRpcSource("Mayanode", "https://mayanode.mayachain.info/"),
+        )
+
+        val cosmosSources = listOf(
+            ThorchainRpcSource("PublicNode", "https://cosmos-rest.publicnode.com/"),
+            ThorchainRpcSource("Polkachu", "https://cosmos-api.polkachu.com/"),
+            ThorchainRpcSource("Keplr", "https://lcd-cosmoshub.keplr.app/"),
+            ThorchainRpcSource("LavenderFive", "https://rest.lavenderfive.com/cosmoshub/"),
         )
     }
 }

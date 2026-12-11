@@ -130,7 +130,7 @@ class ThorchainChainPlugin : ChainPlugin {
         kitManager.thorchainKitWrapper?.thorchainKit?.refresh()
     }
 
-    override fun networkSettingsPage(): HSPage = ThorchainNetworkPage
+    override fun networkSettingsPage(): HSPage = ThorchainNetworkPage(BlockchainType.Thorchain)
 
     override fun blockchainSettingsItem(): BlockchainSettingsModule.BlockchainItem.Chain? {
         val blockchain = rpcSourceManager.blockchain ?: return null
@@ -138,7 +138,7 @@ class ThorchainChainPlugin : ChainPlugin {
             blockchain = blockchain,
             subtitle = rpcSourceManager.rpcSource.name,
             btcLike = false,
-            page = ThorchainNetworkPage,
+            page = ThorchainNetworkPage(BlockchainType.Thorchain),
             statEvent = StatEvent.Open(StatPage.BlockchainSettingsThorchain),
         )
     }

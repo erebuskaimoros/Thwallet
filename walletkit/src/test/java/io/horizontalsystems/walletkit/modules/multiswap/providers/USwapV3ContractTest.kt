@@ -228,6 +228,8 @@ class USwapV3ContractTest {
         assertEquals(BlockchainType.Zcash, USwapProvider.executionChainBlockchainType("ZEC"))
         assertEquals(BlockchainType.Thorchain, USwapProvider.executionChainBlockchainType("THOR"))
         assertEquals(BlockchainType.Mayachain, USwapProvider.executionChainBlockchainType("MAYA"))
+        assertEquals(BlockchainType.Cosmos, USwapProvider.executionChainBlockchainType("GAIA"))
+        assertEquals(BlockchainType.Cosmos, USwapProvider.executionChainBlockchainType("cosmoshub-4"))
         assertEquals(BlockchainType.Arc, USwapProvider.executionChainBlockchainType("ARC"))
         assertNull(USwapProvider.executionChainBlockchainType("UNKNOWN_CHAIN"))
     }

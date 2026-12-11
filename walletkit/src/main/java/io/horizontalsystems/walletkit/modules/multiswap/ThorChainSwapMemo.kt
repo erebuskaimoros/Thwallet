@@ -22,6 +22,7 @@ object ThorChainSwapMemo {
         BlockchainType.ECash,
         BlockchainType.Thorchain,
         BlockchainType.Mayachain,
+        BlockchainType.Cosmos,
     )
 
     private val swapPrefixes = setOf("=", "s", "swap")

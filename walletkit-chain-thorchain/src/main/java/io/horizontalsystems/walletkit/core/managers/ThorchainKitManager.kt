@@ -29,7 +29,8 @@ class ThorchainKitManager(
     private val backgroundManager: BackgroundManager,
     private val rpcSourceManager: ThorchainRpcSourceManager,
     // The kit is unified: Network.Mainnet drives THORChain (RUNE), Network.MayaMainnet drives
-    // Maya (CACAO). App.kt creates one manager instance per chain, so each keeps its own kit.
+    // Maya (CACAO), and Network.CosmosMainnet drives Cosmos Hub (ATOM). Each chain plugin owns
+    // its own manager instance, so each keeps its own kit.
     private val network: Network,
 ) {
     private val scope = CoroutineScope(Dispatchers.Default)
@@ -102,6 +103,7 @@ class ThorchainKitManager(
         accountType is AccountType.Mnemonic -> ThorchainKit.getAddress(accountType.seed, network)
         accountType is AccountType.ThorchainAddress && network == Network.Mainnet -> Address.fromString(accountType.address, network)
         accountType is AccountType.MayachainAddress && network == Network.MayaMainnet -> Address.fromString(accountType.address, network)
+        accountType is AccountType.CosmosAddress && network == Network.CosmosMainnet -> Address.fromString(accountType.address, network)
         else -> throw UnsupportedAccountException()
     }
 

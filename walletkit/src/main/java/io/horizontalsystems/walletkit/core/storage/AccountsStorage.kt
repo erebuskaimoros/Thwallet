@@ -6,10 +6,14 @@ import io.horizontalsystems.walletkit.entities.AccountOrigin
 import io.horizontalsystems.walletkit.entities.AccountType
 import io.horizontalsystems.walletkit.entities.ActiveAccount
 
-class AccountsStorage(appDatabase: AppDatabase) : IAccountsStorage {
+class AccountsStorage internal constructor(
+    private val daoProvider: () -> AccountsDao,
+) : IAccountsStorage {
+
+    constructor(appDatabase: AppDatabase) : this({ appDatabase.accountsDao() })
 
     private val dao: AccountsDao by lazy {
-        appDatabase.accountsDao()
+        daoProvider()
     }
 
     companion object {
@@ -27,6 +31,7 @@ class AccountsStorage(appDatabase: AppDatabase) : IAccountsStorage {
         private const val NEAR_ADDRESS = "near_address"
         private const val THORCHAIN_ADDRESS = "thorchain_address"
         private const val MAYACHAIN_ADDRESS = "mayachain_address"
+        private const val COSMOS_ADDRESS = "cosmos_address"
         private const val BITCOIN_ADDRESS = "bitcoin_address"
         private const val HD_EXTENDED_LEY = "hd_extended_key"
         private const val MONERO_WATCH_ACCOUNT = "monero_watch_account"
@@ -67,6 +72,7 @@ class AccountsStorage(appDatabase: AppDatabase) : IAccountsStorage {
                             NEAR_ADDRESS -> AccountType.NearAddress(record.key!!.value)
                             THORCHAIN_ADDRESS -> AccountType.ThorchainAddress(record.key!!.value)
                             MAYACHAIN_ADDRESS -> AccountType.MayachainAddress(record.key!!.value)
+                            COSMOS_ADDRESS -> AccountType.CosmosAddress(record.key!!.value)
                             BITCOIN_ADDRESS -> AccountType.BitcoinAddress.fromSerialized(record.key!!.value)
                             HD_EXTENDED_LEY -> AccountType.HdExtendedKey(record.key!!.value)
                             MONERO_WATCH_ACCOUNT -> AccountType.MoneroWatchAccount.fromSerialized(record.key!!.value)
@@ -180,6 +186,10 @@ class AccountsStorage(appDatabase: AppDatabase) : IAccountsStorage {
             is AccountType.MayachainAddress -> {
                 key = SecretString(account.type.address)
                 accountType = MAYACHAIN_ADDRESS
+            }
+            is AccountType.CosmosAddress -> {
+                key = SecretString(account.type.address)
+                accountType = COSMOS_ADDRESS
             }
             is AccountType.BitcoinAddress -> {
                 key = SecretString(account.type.serialized)

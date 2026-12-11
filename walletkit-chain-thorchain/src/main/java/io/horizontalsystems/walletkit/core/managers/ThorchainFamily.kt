@@ -4,12 +4,13 @@ import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.marketkit.models.TokenType
 import io.horizontalsystems.thorchainkit.network.Network
 
-// THORChain and MayaChain are served by the same kit; these map the app's BlockchainType to the
-// kit's per-chain Network and to the matching secured-asset TokenType. Native RUNE/CACAO is
-// TokenType.Native; other denoms are ThorchainAsset / MayachainAsset respectively.
+// THORChain, MayaChain, and Cosmos Hub are served by the same kit; these map the app's
+// BlockchainType to the kit's per-chain Network and to the matching secured-asset TokenType.
+// Native RUNE/CACAO/ATOM is TokenType.Native; non-native THORChain denoms are ThorchainAsset.
 
 fun BlockchainType.thorchainNetwork(): Network = when (this) {
     BlockchainType.Mayachain -> Network.MayaMainnet
+    BlockchainType.Cosmos -> Network.CosmosMainnet
     else -> Network.Mainnet
 }
 

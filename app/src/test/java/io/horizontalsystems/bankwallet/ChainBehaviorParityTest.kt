@@ -17,6 +17,7 @@ import io.horizontalsystems.walletkit.chain.solana.SolanaChainPlugin
 import io.horizontalsystems.walletkit.chain.near.NearChainPlugin
 import io.horizontalsystems.walletkit.chain.xrp.XrpChainPlugin
 import io.horizontalsystems.walletkit.chain.stellar.StellarChainPlugin
+import io.horizontalsystems.walletkit.chain.thorchain.CosmosChainPlugin
 import io.horizontalsystems.walletkit.chain.thorchain.MayachainChainPlugin
 import io.horizontalsystems.walletkit.chain.thorchain.ThorchainChainPlugin
 import io.horizontalsystems.walletkit.chain.ton.TonChainPlugin
@@ -101,6 +102,7 @@ class ChainBehaviorParityTest {
         ChainRegistry.register(TonChainPlugin())
         ChainRegistry.register(ThorchainChainPlugin())
         ChainRegistry.register(MayachainChainPlugin())
+        ChainRegistry.register(CosmosChainPlugin())
     }
 
     private val sampleTokenTypes: List<Pair<String, TokenType>> = listOf(
@@ -132,6 +134,7 @@ class ChainBehaviorParityTest {
         "NearAddress" to AccountType.NearAddress("alice.near"),
         "ThorchainAddress" to AccountType.ThorchainAddress("thor"),
         "MayachainAddress" to AccountType.MayachainAddress("maya"),
+        "CosmosAddress" to AccountType.CosmosAddress("cosmos"),
         "BitcoinAddress(Bitcoin)" to AccountType.BitcoinAddress(
             "addr",
             BlockchainType.Bitcoin,

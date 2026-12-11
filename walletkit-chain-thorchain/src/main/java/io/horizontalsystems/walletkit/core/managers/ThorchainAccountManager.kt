@@ -84,6 +84,9 @@ class ThorchainAccountManager(
     }
 
     private fun handle(balances: Map<String, BigInteger>, account: Account, initial: Boolean, nativeDenom: String) {
+        // Cosmos Hub only supports native ATOM; never auto-enable IBC or other bank denoms as ThorchainAsset.
+        if (blockchainType == BlockchainType.Cosmos) return
+
         val shouldAutoEnableTokens = tokenAutoEnableManager.isAutoEnabled(account, blockchainType)
 
         if (initial && account.origin == AccountOrigin.Restored && !account.isWatchAccount && !shouldAutoEnableTokens) {

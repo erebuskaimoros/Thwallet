@@ -42,6 +42,8 @@ class SwapSuspensionTest {
         assertEquals("GNO.XDAI", CanonicalAssetId.of(token(BlockchainType.Gnosis, TokenType.Native)))
         assertEquals("DOGE.DOGE", CanonicalAssetId.of(token(BlockchainType.Dogecoin, TokenType.Native)))
         assertEquals("MAYA.CACAO", CanonicalAssetId.of(token(BlockchainType.Mayachain, TokenType.Native)))
+        assertEquals("GAIA.ATOM", CanonicalAssetId.of(token(BlockchainType.Cosmos, TokenType.Native)))
+        assertEquals("GAIA", CanonicalAssetId.chainOf("GAIA.ATOM"))
         assertEquals("ARC.USDC", CanonicalAssetId.of(token(BlockchainType.Arc, TokenType.Native)))
     }
 

@@ -144,6 +144,7 @@ class AddressHandlerUdn(
             BlockchainType.Near -> "NEAR"
             BlockchainType.Thorchain -> "RUNE"
             BlockchainType.Mayachain -> "CACAO"
+            BlockchainType.Cosmos -> "ATOM"
             BlockchainType.Monero -> "XMR"
             BlockchainType.Zano -> "ZANO"
             is BlockchainType.Unsupported -> blockchainType.uid

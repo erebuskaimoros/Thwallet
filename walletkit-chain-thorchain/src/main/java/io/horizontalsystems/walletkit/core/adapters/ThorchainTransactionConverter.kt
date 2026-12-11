@@ -85,6 +85,9 @@ class ThorchainTransactionConverter(
 
         return if (denom == network.nativeDenom) {
             baseToken
+        } else if (blockchainType == BlockchainType.Cosmos) {
+            // Cosmos Hub only supports native ATOM; never map IBC/other denoms to ThorchainAsset.
+            null
         } else {
             coinManager.getToken(TokenQuery(blockchainType, thorchainAssetType(blockchainType, denom)))
         }
@@ -101,10 +104,10 @@ class ThorchainTransactionConverter(
             TransactionValue.CoinValue(token, amount)
         } else {
             val ticker = try {
-                network.assetResolver.assetFor(transfer.asset).ticker
+                network.assetResolver.assetFor(transfer.asset)?.ticker
             } catch (_: Throwable) {
-                transfer.asset.substringAfterLast('.').substringBefore('-').uppercase()
-            }
+                null
+            } ?: transfer.asset.substringAfterLast('.').substringBefore('-').uppercase()
             TransactionValue.TokenValue(
                 tokenName = ticker,
                 tokenCode = ticker,
@@ -119,7 +122,8 @@ class ThorchainTransactionConverter(
     // Asset.fromString throws on the delimiter-less denom form and TCY transfers
     // would silently degrade to a coin-less value that every token filter drops
     private fun denom(midgardAsset: String): String? = try {
-        network.assetResolver.denomFor(network.assetResolver.assetFor(midgardAsset))
+        val asset = network.assetResolver.assetFor(midgardAsset) ?: return null
+        network.assetResolver.denomFor(asset)
     } catch (_: Throwable) {
         null
     }

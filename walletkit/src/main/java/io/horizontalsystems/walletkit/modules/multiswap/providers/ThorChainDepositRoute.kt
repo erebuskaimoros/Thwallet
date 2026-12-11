@@ -143,25 +143,77 @@ object ThorChainDepositRoute {
     }
 
     /**
-     * How a settlement-chain sell (RUNE, CACAO, a secured asset) executes the route. The server
-     * labels every delivery that rides the chain's own memo field cosmos_memo, with or without
-     * a vault: a route that names an inbound vault (Maya's THORChain inbound for RUNE) is a bank
-     * send to it, one that names none is a MsgDeposit on the chain itself. A delivery of another
-     * kind that names no vault contradicts itself and is refused rather than sent somewhere.
+     * How a Cosmos-family sell (RUNE, CACAO, a secured asset, or GAIA.ATOM) executes the route.
+     * The server labels every delivery that rides the chain's own memo field `cosmos_memo`, with
+     * or without a vault: a route that names an inbound vault (Maya's THORChain inbound for RUNE,
+     * or THORChain's GAIA inbound for ATOM) is a bank `MsgSend` to it, while one that names none
+     * is a `MsgDeposit` on the settlement chain itself (only when [allowMsgDeposit] is true —
+     * standard Cosmos Hub has no `MsgDeposit` and MUST always carry an inbound vault address).
+     * A delivery of another kind that names no vault contradicts itself and is refused rather
+     * than sent somewhere.
      */
-    fun settlementTransfer(execution: Execution): SettlementTransfer {
+    fun settlementTransfer(
+        execution: Execution,
+        allowMsgDeposit: Boolean = true,
+        expectedAddressPrefix: String? = null,
+    ): SettlementTransfer {
         if (execution.method != METHOD) {
             throw IllegalStateException("Only vault deposits are supported on the settlement chains")
         }
-        val memo = execution.memo ?: throw IllegalStateException("No THORChain deposit memo")
+        val memo = execution.memo?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("No THORChain deposit memo")
+        val rawInboundAddress = execution.inboundAddress
         val inboundAddress = execution.resolvedDepositAddress()
         val cosmosMemo = execution.delivery?.kind == COSMOS_MEMO_DELIVERY
 
+        if (!allowMsgDeposit) {
+            if (!cosmosMemo) {
+                throw IllegalStateException("Vault deposit requires $COSMOS_MEMO_DELIVERY delivery on this chain, got: ${execution.delivery?.kind}")
+            }
+            val executionChain = execution.chain?.takeIf { it.isNotBlank() }
+            if (executionChain != null && expectedAddressPrefix != null) {
+                val expectedChain = expectedExecutionBlockchainType(expectedAddressPrefix)
+                val resolvedChain = USwapProvider.executionChainBlockchainType(executionChain)
+                if (expectedChain != null && resolvedChain != expectedChain) {
+                    throw IllegalStateException("Vault deposit execution chain $executionChain does not match expected prefix $expectedAddressPrefix")
+                }
+            }
+        }
+
+        if (inboundAddress != null) {
+            if (expectedAddressPrefix != null) {
+                requireBech32Prefix(
+                    rawAddress = rawInboundAddress ?: inboundAddress,
+                    expectedPrefix = expectedAddressPrefix,
+                    label = "Vault inbound address",
+                )
+            }
+            return SettlementTransfer.Send(inboundAddress, memo)
+        }
+
         return when {
-            inboundAddress != null -> SettlementTransfer.Send(inboundAddress, memo)
-            cosmosMemo -> SettlementTransfer.Deposit(memo)
+            cosmosMemo && allowMsgDeposit -> SettlementTransfer.Deposit(memo)
+            cosmosMemo -> throw IllegalStateException("Vault deposit requires an inbound address on this chain")
             else -> throw IllegalStateException("A ${execution.delivery?.kind} route names no vault")
         }
+    }
+
+    internal fun requireBech32Prefix(rawAddress: String, expectedPrefix: String, label: String) {
+        val canonicalPrefix = "${expectedPrefix}1"
+        if (rawAddress != rawAddress.trim() ||
+            !rawAddress.startsWith(canonicalPrefix) ||
+            rawAddress.length <= canonicalPrefix.length ||
+            !rawAddress.all { it in 'a'..'z' || it in '0'..'9' }
+        ) {
+            throw IllegalStateException("$label must be a canonical lowercase ${expectedPrefix}1... address")
+        }
+    }
+
+    private fun expectedExecutionBlockchainType(addressPrefix: String): BlockchainType? = when (addressPrefix) {
+        "cosmos" -> BlockchainType.Cosmos
+        "thor" -> BlockchainType.Thorchain
+        "maya" -> BlockchainType.Mayachain
+        else -> null
     }
 
     /**

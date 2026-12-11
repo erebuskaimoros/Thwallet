@@ -23,6 +23,7 @@ object WatchAddressModule {
         add(BlockchainType.Near)
         add(BlockchainType.Thorchain)
         add(BlockchainType.Mayachain)
+        add(BlockchainType.Cosmos)
         add(BlockchainType.Monero)
         add(BlockchainType.Solana)
     }

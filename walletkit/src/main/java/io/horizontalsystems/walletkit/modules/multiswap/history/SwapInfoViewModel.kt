@@ -238,6 +238,7 @@ class SwapInfoViewModel(
             BlockchainType.Near -> "https://nearblocks.io/txns/$txHash"
             BlockchainType.Thorchain -> "https://runescan.io/tx/$txHash"
             BlockchainType.Mayachain -> "https://www.mayascan.org/tx/$txHash"
+            BlockchainType.Cosmos -> "https://www.mintscan.io/cosmos/tx/$txHash"
             BlockchainType.Zano -> "https://explorer.zano.org/transaction/$txHash"
             EvmNetworkCatalog.cronos -> "https://explorer.cronos.com/tx/$txHash"
             EvmNetworkCatalog.blast -> "https://blastscan.io/tx/$txHash"

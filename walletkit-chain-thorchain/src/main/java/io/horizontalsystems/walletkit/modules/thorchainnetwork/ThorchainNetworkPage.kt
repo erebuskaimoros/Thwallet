@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.rememberAsyncImagePainter
+import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.walletkit.R
 import io.horizontalsystems.walletkit.core.imageUrl
 import io.horizontalsystems.walletkit.modules.nav3.HSNavigation
@@ -39,12 +40,17 @@ import io.horizontalsystems.walletkit.ui.compose.components.subhead2_grey
 import kotlinx.serialization.Serializable
 
 @Serializable
-data object ThorchainNetworkPage : HSPage() {
+data class ThorchainNetworkPage(
+    val blockchainType: BlockchainType = BlockchainType.Thorchain,
+) : HSPage() {
 
     @Composable
     override fun GetContent(navigation: HSNavigation) {
         ThorchainNetworkScreen(
-            viewModel(factory = ThorchainNetworkModule.Factory()),
+            viewModel(
+                key = blockchainType.uid,
+                factory = ThorchainNetworkModule.Factory(blockchainType),
+            ),
             navigation
         )
     }

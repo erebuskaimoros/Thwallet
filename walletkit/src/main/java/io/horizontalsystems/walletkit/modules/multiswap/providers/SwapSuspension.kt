@@ -146,6 +146,7 @@ object CanonicalAssetId {
         BlockchainType.Near to "NEAR",
         BlockchainType.Thorchain to "THOR",
         BlockchainType.Mayachain to "MAYA",
+        BlockchainType.Cosmos to "GAIA",
     )
 
     /**
@@ -185,6 +186,7 @@ object CanonicalAssetId {
         BlockchainType.Near to "NEAR",
         BlockchainType.Thorchain to "RUNE",
         BlockchainType.Mayachain to "CACAO",
+        BlockchainType.Cosmos to "ATOM",
     )
 
     private const val WSOL_MINT = "So11111111111111111111111111111111111111112"

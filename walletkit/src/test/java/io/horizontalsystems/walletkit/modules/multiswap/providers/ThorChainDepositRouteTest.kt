@@ -89,6 +89,81 @@ class ThorChainDepositRouteTest {
     }
 
     @Test
+    fun `settlement sell with allowMsgDeposit false requires an inbound vault even for cosmos_memo`() {
+        val cosmosVault = "cosmos10y356csjsefu3gtqe505he6p40a8dm7kmqr0nx"
+        val transfer = ThorChainDepositRoute.settlementTransfer(
+            execution(inboundAddress = cosmosVault, delivery = delivery("cosmos_memo")),
+            allowMsgDeposit = false,
+        )
+        assertEquals(SettlementTransfer.Send(cosmosVault, memo), transfer)
+
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainDepositRoute.settlementTransfer(
+                execution(inboundAddress = null, delivery = delivery("cosmos_memo")),
+                allowMsgDeposit = false,
+            )
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ThorChainDepositRoute.settlementTransfer(
+                execution(inboundAddress = "   ", delivery = delivery("cosmos_memo")),
+                allowMsgDeposit = false,
+            )
+        }
+    }
+
+    @Test
+    fun `settlement sell enforces canonical bech32 prefix, cosmos_memo delivery, and execution chain when allowMsgDeposit is false`() {
+        val cosmosVault = "cosmos10y356csjsefu3gtqe505he6p40a8dm7kmqr0nx"
+        val accepted = ThorChainDepositRoute.settlementTransfer(
+            execution(inboundAddress = cosmosVault, delivery = delivery("cosmos_memo")).copy(chain = "GAIA"),
+            allowMsgDeposit = false,
+            expectedAddressPrefix = "cosmos",
+        )
+        assertEquals(SettlementTransfer.Send(cosmosVault, memo), accepted)
+
+        // Wrong prefixes, EVM addresses, uppercase, or whitespace-padded inbound addresses are refused
+        for (badVault in listOf(
+            "thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0",
+            "maya1gm00vwsfcp48enm4uv9e5dhm37jtd0ye2fs0sl",
+            "0x6b4068070d95d87b321909bb21c8979fba2b8876",
+            "COSMOS10Y356CSJSEFU3GTQE505HE6P40A8DM7KMQR0NX",
+            " $cosmosVault",
+            "$cosmosVault ",
+            "cosmos1",
+        )) {
+            assertThrows(IllegalStateException::class.java) {
+                ThorChainDepositRoute.settlementTransfer(
+                    execution(inboundAddress = badVault, delivery = delivery("cosmos_memo")).copy(chain = "GAIA"),
+                    allowMsgDeposit = false,
+                    expectedAddressPrefix = "cosmos",
+                )
+            }
+        }
+
+        // Non-cosmos_memo or missing delivery kind is refused on Cosmos Hub
+        for (badDelivery in listOf(null, delivery("utxo_op_return"), delivery("evm_contract_call"))) {
+            assertThrows(IllegalStateException::class.java) {
+                ThorChainDepositRoute.settlementTransfer(
+                    execution(inboundAddress = cosmosVault, delivery = badDelivery).copy(chain = "GAIA"),
+                    allowMsgDeposit = false,
+                    expectedAddressPrefix = "cosmos",
+                )
+            }
+        }
+
+        // Mismatched execution.chain is refused when present
+        for (badChain in listOf("THOR", "MAYA", "BTC", "UNKNOWN")) {
+            assertThrows(IllegalStateException::class.java) {
+                ThorChainDepositRoute.settlementTransfer(
+                    execution(inboundAddress = cosmosVault, delivery = delivery("cosmos_memo")).copy(chain = badChain),
+                    allowMsgDeposit = false,
+                    expectedAddressPrefix = "cosmos",
+                )
+            }
+        }
+    }
+
+    @Test
     fun `settlement sell refuses a route without a memo or of another method`() {
         assertThrows(IllegalStateException::class.java) {
             ThorChainDepositRoute.settlementTransfer(execution(inboundAddress = null, memo = null, delivery = delivery("cosmos_memo")))
@@ -218,6 +293,7 @@ class ThorChainDepositRouteTest {
         val ethDest = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
         val thorDest = "thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0"
         val zecT1 = "t1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU"
+        val cosmosDest = "cosmos19rl4cm2hmr8afy4kldpxz3fka4jguq0auqdal4"
 
         ThorChainDepositRoute.requireMemoDestination(
             execution(memo = "=:b:$btcDest:27504/1/0").copy(protocol = "THORCHAIN"),
@@ -238,6 +314,11 @@ class ThorChainDepositRouteTest {
             execution(memo = "=:ZEC.ZEC:$zecT1:0/1/0").copy(protocol = "THORCHAIN"),
             zecT1,
             BlockchainType.Zcash,
+        )
+        ThorChainDepositRoute.requireMemoDestination(
+            execution(memo = "=:GAIA.ATOM:$cosmosDest:0/1/0").copy(protocol = "THORCHAIN"),
+            cosmosDest,
+            BlockchainType.Cosmos,
         )
     }
 

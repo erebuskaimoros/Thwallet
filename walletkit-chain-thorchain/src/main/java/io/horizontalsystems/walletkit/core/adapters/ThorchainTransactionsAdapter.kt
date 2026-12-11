@@ -20,9 +20,11 @@ class ThorchainTransactionsAdapter(
 ) : ITransactionsAdapter {
     private val thorchainKit = thorchainKitWrapper.thorchainKit
 
-    private val isMaya = thorchainKit.network == Network.MayaMainnet
-
-    override val explorerTitle = if (isMaya) "MayaScan" else "RuneScan"
+    override val explorerTitle = when (thorchainKit.network) {
+        Network.MayaMainnet -> "MayaScan"
+        Network.CosmosMainnet -> "Mintscan"
+        else -> "RuneScan"
+    }
 
     override val transactionsState: AdapterState
         get() = thorchainKit.transactionsSyncState.toAdapterState()
@@ -92,11 +94,9 @@ class ThorchainTransactionsAdapter(
         return true
     }
 
-    override fun getTransactionUrl(transactionHash: String): String {
-        return if (isMaya) {
-            "https://www.mayascan.org/tx/$transactionHash"
-        } else {
-            "https://runescan.io/tx/$transactionHash"
-        }
+    override fun getTransactionUrl(transactionHash: String): String = when (thorchainKit.network) {
+        Network.MayaMainnet -> "https://www.mayascan.org/tx/$transactionHash"
+        Network.CosmosMainnet -> "https://www.mintscan.io/cosmos/tx/$transactionHash"
+        else -> "https://runescan.io/tx/$transactionHash"
     }
 }

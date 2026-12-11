@@ -180,6 +180,7 @@ class BalanceViewItemFactory {
             BlockchainType.Near,
             BlockchainType.Thorchain,
             BlockchainType.Mayachain,
+            BlockchainType.Cosmos,
             BlockchainType.Ton -> 50
 
             is BlockchainType.Unsupported -> 0

@@ -264,6 +264,7 @@ class WatchAddressViewModel(
         BlockchainType.Near -> Type.NearAddress
         BlockchainType.Thorchain -> Type.ThorchainAddress
         BlockchainType.Mayachain -> Type.MayachainAddress
+        BlockchainType.Cosmos -> Type.CosmosAddress
         BlockchainType.Monero -> Type.MoneroAddress
         BlockchainType.Zcash,
         BlockchainType.Zano,
@@ -324,6 +325,7 @@ class WatchAddressViewModel(
             Type.NearAddress -> SubmitButtonType.Watch(address != null)
             Type.ThorchainAddress -> SubmitButtonType.Watch(address != null)
             Type.MayachainAddress -> SubmitButtonType.Watch(address != null)
+            Type.CosmosAddress -> SubmitButtonType.Watch(address != null)
             Type.MoneroAddress -> SubmitButtonType.Watch(address != null && viewKey != null)
             Type.Unsupported -> SubmitButtonType.Watch(false)
         }
@@ -365,6 +367,10 @@ class WatchAddressViewModel(
             AccountType.MayachainAddress(it.hex)
         }
 
+        Type.CosmosAddress -> address?.let {
+            AccountType.CosmosAddress(it.hex)
+        }
+
         Type.MoneroAddress -> address?.let {
             AccountType.MoneroWatchAccount(it.hex, viewKey!!, birthdayHeight ?: 1)
         }
@@ -384,6 +390,7 @@ class WatchAddressViewModel(
         NearAddress,
         ThorchainAddress,
         MayachainAddress,
+        CosmosAddress,
         MoneroAddress,
         Unsupported
     }

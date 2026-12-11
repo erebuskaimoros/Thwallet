@@ -15,6 +15,8 @@ object MultiSwapProviderRegistry {
      * - Bitcoin-family UTXO (`utxo_op_return` -> local OP_RETURN deposit with DOGE P2PKH filter)
      * - THORChain / Maya settlement chains (`cosmos_memo` -> local `MsgDeposit` / `MsgSend`,
      *   including THORChain Secured Assets)
+     * - Native Cosmos Hub (`TokenType.Native` only -> `cosmos_memo` with `inboundAddress` ->
+     *   local Cosmos bank `MsgSend` carrying `TxBody.memo`, never `MsgDeposit`)
      * - Tron (`unsignedTx` `kind == "tron"` -> strictly validated protobuf + `txID` ->
      *   `SendTransactionData.Tron.WithCreateTransaction` preserving `raw_data.data`)
      * - Native Solana (`TokenType.Native` only -> locally built Legacy wire tx with SystemProgram
@@ -36,6 +38,7 @@ object MultiSwapProviderRegistry {
             chain in thorChainDepositSourceChains -> true
             chain == BlockchainType.Solana -> token.type == TokenType.Native
             chain == BlockchainType.Xrp -> token.type == TokenType.Native
+            chain == BlockchainType.Cosmos -> token.type == TokenType.Native
             else -> false
         }
     }
@@ -46,6 +49,9 @@ object MultiSwapProviderRegistry {
      */
     internal fun supportsThorChainMemolessSource(token: Token): Boolean =
         token.blockchainType == BlockchainType.Zcash && token.type == TokenType.Native
+
+    internal fun supportsMayaDepositSource(token: Token): Boolean =
+        token.blockchainType != BlockchainType.Xrp && token.blockchainType != BlockchainType.Cosmos
 
     private val thorChainDepositSourceChains = setOf(
         BlockchainType.Bitcoin,
@@ -74,9 +80,9 @@ object MultiSwapProviderRegistry {
         ),
         USwapProvider(UProvider.ThorChain, supportsSourceToken = ::supportsThorChainDepositSource),
         USwapProvider(UProvider.ThorChainMemoless, supportsSourceToken = ::supportsThorChainMemolessSource),
-        // An XRP payment carries no memo, so an XRP sell cannot fund a vault deposit locally:
-        // the vault-settled card does not offer it.
-        USwapProvider(UProvider.Maya, supportsSourceToken = { it.blockchainType != BlockchainType.Xrp }),
+        // An XRP payment carries no memo, and Maya Protocol does not support Cosmos Hub sells:
+        // the vault-settled Maya card excludes both source chains.
+        USwapProvider(UProvider.Maya, supportsSourceToken = ::supportsMayaDepositSource),
         USwapProvider(UProvider.OneInch),
         USwapProvider(UProvider.Uniswap),
         USwapProvider(UProvider.PancakeSwap),

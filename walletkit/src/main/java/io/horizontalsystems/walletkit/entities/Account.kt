@@ -145,6 +145,9 @@ sealed class AccountType {
     data class MayachainAddress(val address: String) : AccountType()
 
     @Serializable
+    data class CosmosAddress(val address: String) : AccountType()
+
+    @Serializable
     data class BitcoinAddress(
         val address: String,
         val blockchainType: BlockchainType,
@@ -357,6 +360,7 @@ sealed class AccountType {
             is NearAddress -> "NEAR Account"
             is ThorchainAddress -> "THORChain Address"
             is MayachainAddress -> "Maya Address"
+            is CosmosAddress -> "Cosmos Address"
             is EvmPrivateKey -> "EVM Private Key"
             is TronPrivateKey -> "TRON Private Key"
             is Passkey -> "Passkey"
@@ -407,6 +411,7 @@ sealed class AccountType {
             is NearAddress -> "NEAR"
             is ThorchainAddress -> "THORChain"
             is MayachainAddress -> "Maya"
+            is CosmosAddress -> "Cosmos"
             // BitcoinAddress covers every UTXO chain, so the label comes from the address's own chain.
             is BitcoinAddress -> when (blockchainType) {
                 BlockchainType.Bitcoin -> "BTC"
@@ -444,6 +449,7 @@ sealed class AccountType {
             is NearAddress -> true
             is ThorchainAddress -> true
             is MayachainAddress -> true
+            is CosmosAddress -> true
             is BitcoinAddress -> true
             is HdExtendedKey -> hdExtendedKey.isPublic
             is MoneroWatchAccount -> true
@@ -461,6 +467,7 @@ sealed class AccountType {
             is NearAddress -> address
             is ThorchainAddress -> address
             is MayachainAddress -> address
+            is CosmosAddress -> address
             is BitcoinAddress -> address
             is HdExtendedKey -> keySerialized
             is MoneroWatchAccount -> address

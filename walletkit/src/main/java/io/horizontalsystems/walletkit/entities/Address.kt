@@ -60,6 +60,7 @@ val BitcoinAddress.tokenType: TokenType
         BlockchainType.Near,
         BlockchainType.Thorchain,
         BlockchainType.Mayachain,
+        BlockchainType.Cosmos,
         BlockchainType.Monero,
         BlockchainType.Zano,
         is BlockchainType.Unsupported,

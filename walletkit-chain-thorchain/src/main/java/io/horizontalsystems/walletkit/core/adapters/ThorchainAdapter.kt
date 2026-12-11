@@ -14,7 +14,9 @@ import io.horizontalsystems.walletkit.entities.Wallet
 import io.horizontalsystems.marketkit.models.TokenType
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.Asset
+import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.thorchainkit.transaction.Signer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -88,10 +90,7 @@ class ThorchainAdapter(
             }
         }
         coroutineScope.launch {
-            try {
-                cachedFee = thorchainKit.estimateFee().toBigDecimal().movePointLeft(thorchainKit.decimals)
-            } catch (_: Throwable) {
-            }
+            refreshFee()
         }
     }
 
@@ -101,6 +100,9 @@ class ThorchainAdapter(
 
     override fun refresh() {
         thorchainKit.refresh()
+        coroutineScope.launch {
+            refreshFee()
+        }
     }
 
     override val debugInfo: String
@@ -116,23 +118,47 @@ class ThorchainAdapter(
 
     override val isNativeCoin = denom == thorchainKit.nativeDenom
 
-    // network fee is fixed; the cached value is refreshed from the node on start()
-    private var cachedFee: BigDecimal = BigDecimal("0.02")
+    // Cached network fee initialized per chain and refreshed from the node on start()/refresh()
+    // and live on confirm screen entry.
+    @Volatile
+    private var cachedFee: BigDecimal = defaultFeeForNetwork(thorchainKit.network)
 
     override val fee: BigDecimal
         get() = cachedFee
+
+    suspend fun refreshFee(): BigDecimal {
+        return try {
+            thorchainKit.estimateFee()
+                .toBigDecimal()
+                .movePointLeft(thorchainKit.decimals)
+                .also { cachedFee = it }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Throwable) {
+            cachedFee
+        }
+    }
 
     override fun validate(address: String) {
         Address.fromString(address, thorchainKit.network)
     }
 
-    override suspend fun send(amount: BigDecimal, address: String, memo: String?): String {
+    override suspend fun send(amount: BigDecimal, address: String, memo: String?): String =
+        send(amount, address, memo, feeAmount = null)
+
+    suspend fun send(
+        amount: BigDecimal,
+        address: String,
+        memo: String?,
+        feeAmount: BigDecimal?
+    ): String {
         return thorchainKit.send(
             to = Address.fromString(address, thorchainKit.network),
             amount = amount.movePointRight(thorchainKit.decimals).toBigInteger(),
             denom = denom,
             memo = memo,
-            signer = signer
+            signer = signer,
+            feeAmount = feeAmount?.movePointRight(thorchainKit.decimals)?.toBigInteger()
         )
     }
 
@@ -143,5 +169,13 @@ class ThorchainAdapter(
             memo = memo,
             signer = signer
         )
+    }
+
+    companion object {
+        internal fun defaultFeeForNetwork(network: Network): BigDecimal = when (network) {
+            Network.CosmosMainnet -> BigDecimal("0.005")
+            Network.MayaMainnet -> BigDecimal("0.2")
+            else -> BigDecimal("0.02")
+        }
     }
 }
