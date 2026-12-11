@@ -56,6 +56,7 @@ class SendTransactionServiceTron(private val token: Token) : AbstractSendTransac
     private var sendTransactionData: SendTransactionData.Tron? = null
     private var loading = true
     private var nativeTokenAmount: BigDecimal? = null
+    private var trc20TokenAmount: BigDecimal? = null
 
     // Kit-side forms of the kit-free payloads in sendTransactionData, built in setSendTransactionData.
     private var builtContract: Contract? = null
@@ -86,6 +87,7 @@ class SendTransactionServiceTron(private val token: Token) : AbstractSendTransac
 
         val fee = feeState.fee
         val trxAmount = nativeTokenAmount ?: BigDecimal.ZERO
+        val tokenAmount = trc20TokenAmount
 
         val cautions = buildList {
             val total = trxAmount + (fee ?: BigDecimal.ZERO)
@@ -95,6 +97,15 @@ class SendTransactionServiceTron(private val token: Token) : AbstractSendTransac
                         s = TranslatableString.ResString(R.string.FeeSettings_Error_FeeEstimateFailed),
                         type = Type.Error,
                         description = TranslatableString.PlainString(error.message ?: error.javaClass.simpleName),
+                    ).toCautionViewItem()
+                )
+            }
+            if (!token.type.isNative && tokenAmount != null && adapter.balanceData.available < tokenAmount) {
+                add(
+                    HSCaution(
+                        s = TranslatableString.PlainString(Translator.getString(R.string.EthereumTransaction_Error_InsufficientBalance_Title)),
+                        type = Type.Error,
+                        description = TranslatableString.PlainString(Translator.getString(R.string.Swap_ErrorInsufficientBalance)),
                     ).toCautionViewItem()
                 )
             }
@@ -168,16 +179,23 @@ class SendTransactionServiceTron(private val token: Token) : AbstractSendTransac
                     trc20Adapter.approveTrc20TriggerSmartContract(data.spenderAddress, it)
                 } ?: trc20Adapter.approveTrc20TriggerSmartContractUnlim(data.spenderAddress)
                 builtContract = contract
+                trc20TokenAmount = null
                 nativeTokenAmount = extractTrxSun(contract)?.toBigDecimal(nativeToken.decimals)
                 feeService.setContract(contract)
             }
             is SendTransactionData.Tron.WithCreateTransaction -> {
                 val transaction = gson.fromJson(data.rawTransaction, CreatedTransaction::class.java)
                 createdTransaction = transaction
+                trc20TokenAmount = if (!token.type.isNative) {
+                    data.tokenAmount ?: extractTrc20Amount(transaction, token.decimals)
+                } else {
+                    null
+                }
                 nativeTokenAmount = extractTrxSun(transaction).toBigDecimal(nativeToken.decimals)
                 feeService.setCreatedTransaction(transaction)
             }
             is SendTransactionData.Tron.Simple -> {
+                trc20TokenAmount = if (!token.type.isNative) data.amount else null
                 nativeTokenAmount = if (token.type.isNative) data.amount else BigDecimal.ZERO
                 feeService.setAmount(data.amount)
                 feeService.setTronAddress(TronAddress.fromBase58(data.address))
@@ -194,7 +212,7 @@ class SendTransactionServiceTron(private val token: Token) : AbstractSendTransac
             }
             is SendTransactionData.Tron.WithCreateTransaction -> {
                 val transaction = createdTransaction ?: throw IllegalStateException("Transaction is not parsed")
-                adapter.send(transaction)
+                adapter.sendRawTransaction(d.rawTransaction, transaction)
             }
             is SendTransactionData.Tron.Simple -> adapter.send(d.amount, TronAddress.fromBase58(d.address), feeLimit)
             null -> throw IllegalStateException("Not supported")
@@ -257,5 +275,23 @@ class SendTransactionServiceTron(private val token: Token) : AbstractSendTransac
         }
 
         return totalSun
+    }
+
+    internal fun extractTrc20Amount(tx: CreatedTransaction, decimals: Int): BigDecimal? =
+        Companion.extractTrc20Amount(tx, decimals)
+
+    companion object {
+        internal fun extractTrc20Amount(tx: CreatedTransaction, decimals: Int): BigDecimal? {
+            val contract = tx.raw_data.contract.singleOrNull() ?: return null
+            if (contract.type != "TriggerSmartContract") return null
+            val hex = contract.parameter.value.data?.removePrefix("0x")?.lowercase() ?: return null
+            val rawWord = when {
+                hex.startsWith("a9059cbb") && hex.length >= 8 + 64 * 2 -> hex.substring(8 + 64, 8 + 128)
+                hex.startsWith("44bc937b") && hex.length >= 8 + 64 * 3 -> hex.substring(8 + 128, 8 + 192)
+                else -> return null
+            }
+            val raw = runCatching { BigInteger(rawWord, 16) }.getOrNull() ?: return null
+            return raw.toBigDecimal(decimals)
+        }
     }
 }

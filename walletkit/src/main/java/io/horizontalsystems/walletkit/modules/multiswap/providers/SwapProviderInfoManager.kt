@@ -206,7 +206,8 @@ class SwapProviderInfoManager(
         ): Boolean {
             if (swapQuote.tokenOut.blockchainType != BlockchainType.Zcash) return false
 
-            if (SwapSuspensionIndex.serverId(providerId) == UProvider.ThorChain.id) return true
+            val serverId = SwapSuspensionIndex.serverId(providerId)
+            if (serverId == UProvider.ThorChain.id || serverId == UProvider.ThorChainMemoless.id) return true
 
             USwapProvider.routeZcashDestinationAllowsUnified(swapQuote)?.let { allowsUnified ->
                 return !allowsUnified

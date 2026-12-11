@@ -655,15 +655,18 @@ class ThorChainAggregatorV3ClientTest {
     }
 
     @Test
-    fun `u_THORCHAIN sell-chain gate excludes Zcash, XRP, Solana, and unsupported chains while allowing buys and supported sells`() {
+    fun `u_THORCHAIN sell-chain gate allows TRON, native SOL, and native XRP while excluding Zcash and non-native SOL or XRP tokens`() {
         val btc = Token(Coin("bitcoin", "Bitcoin", "BTC"), Blockchain(BlockchainType.Bitcoin, "Bitcoin", null), TokenType.Native, 8)
         val doge = Token(Coin("dogecoin", "Dogecoin", "DOGE"), Blockchain(BlockchainType.Dogecoin, "Dogecoin", null), TokenType.Native, 8)
         val rune = Token(Coin("thorchain", "THORChain", "RUNE"), Blockchain(BlockchainType.Thorchain, "THORChain", null), TokenType.Native, 8)
         val securedBtc = Token(Coin("btc-secured", "Bitcoin", "BTC"), Blockchain(BlockchainType.Thorchain, "THORChain", null), TokenType.ThorchainAsset("btc-btc"), 8)
         val trx = Token(Coin("tron", "Tron", "TRX"), Blockchain(BlockchainType.Tron, "Tron", null), TokenType.Native, 6)
+        val trc20Usdt = Token(Coin("usdt", "Tether", "USDT"), Blockchain(BlockchainType.Tron, "Tron", null), TokenType.Eip20("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"), 6)
         val zec = Token(Coin("zcash", "Zcash", "ZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Native, 8)
         val xrp = Token(Coin("ripple", "XRP", "XRP"), Blockchain(BlockchainType.Xrp, "XRP", null), TokenType.Native, 6)
+        val xrpIssued = Token(Coin("rlusd", "RLUSD", "RLUSD"), Blockchain(BlockchainType.Xrp, "XRP", null), TokenType.XrpAsset("RLUSD", "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"), 6)
         val sol = Token(Coin("solana", "Solana", "SOL"), Blockchain(BlockchainType.Solana, "Solana", null), TokenType.Native, 9)
+        val splUsdc = Token(Coin("usdc-sol", "USD Coin", "USDC"), Blockchain(BlockchainType.Solana, "Solana", null), TokenType.Spl("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), 6)
 
         val thorProvider = USwapProvider(
             UProvider.ThorChain,
@@ -679,14 +682,17 @@ class ThorChainAggregatorV3ClientTest {
                     rune to "THOR.RUNE",
                     securedBtc to "BTC-BTC",
                     trx to "TRON.TRX",
+                    trc20Usdt to "TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T",
                     zec to "ZEC.ZEC",
                     xrp to "XRP.XRP",
+                    xrpIssued to "XRP.RLUSD",
                     sol to "SOL.SOL",
+                    splUsdc to "SOL.USDC-EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                 )
             )
         }
 
-        // Supported sell chains (EVM, UTXO, RUNE, Secured Asset, Tron)
+        // Supported sell chains (EVM, UTXO, RUNE, Secured Asset, Tron TRX/TRC-20, native SOL, native XRP)
         assertTrue(thorProvider.supports(eth, btc))
         assertTrue(thorProvider.supports(usdc, btc))
         assertTrue(thorProvider.supports(btc, eth))
@@ -694,13 +700,17 @@ class ThorChainAggregatorV3ClientTest {
         assertTrue(thorProvider.supports(rune, btc))
         assertTrue(thorProvider.supports(securedBtc, eth))
         assertTrue(thorProvider.supports(trx, btc))
+        assertTrue(thorProvider.supports(trc20Usdt, btc))
+        assertTrue(thorProvider.supports(sol, btc))
+        assertTrue(thorProvider.supports(xrp, btc))
 
-        // ZEC and XRP are supported as buy targets (tokenOut), NOT as sell sources (tokenIn)
+        // ZEC remains buy-only; non-native SOL SPL and XRP issued tokens are excluded on sell side
         assertTrue(thorProvider.supports(btc, zec))
         assertTrue(thorProvider.supports(eth, xrp))
+        assertTrue(thorProvider.supports(eth, sol))
         assertFalse(thorProvider.supports(zec, btc))
-        assertFalse(thorProvider.supports(xrp, btc))
-        assertFalse(thorProvider.supports(sol, btc))
+        assertFalse(thorProvider.supports(splUsdc, btc))
+        assertFalse(thorProvider.supports(xrpIssued, btc))
     }
 
     @Test
@@ -791,6 +801,502 @@ class ThorChainAggregatorV3ClientTest {
         assertTrue(SwapProviderInfoManager.zcashTransparentRecipientOnly("u_THORCHAIN", quoteWithoutRules, SwapExecutionTypes()))
         assertTrue(SwapProviderInfoManager.zcashTransparentRecipientOnly(THORCHAIN_PROVIDER_ID, quoteWithoutRules, executionTypes))
         assertFalse(SwapProviderInfoManager.zcashTransparentRecipientOnly("u_MAYACHAIN", quoteWithoutRules, executionTypes))
+    }
+
+    // --- THORCHAIN_MEMOLESS (ZEC sells only + exact 1e-8 zatoshi commit validation) ---
+
+    @Test
+    fun `u_THORCHAIN_MEMOLESS supports only native ZEC sells, is active, and batches cleanly on ZEC sells`() = runBlocking {
+        val zec = Token(Coin("zcash", "Zcash", "ZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Native, 8)
+        val nonNativeZec = Token(Coin("zcash-wrapped", "Wrapped ZEC", "wZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Unsupported("custom", "x"), 8)
+        val btc = Token(Coin("bitcoin", "Bitcoin", "BTC"), Blockchain(BlockchainType.Bitcoin, "Bitcoin", null), TokenType.Native, 8)
+        val sol = Token(Coin("solana", "Solana", "SOL"), Blockchain(BlockchainType.Solana, "Solana", null), TokenType.Native, 9)
+        val xrp = Token(Coin("ripple", "XRP", "XRP"), Blockchain(BlockchainType.Xrp, "XRP", null), TokenType.Native, 6)
+        val trx = Token(Coin("tron", "Tron", "TRX"), Blockchain(BlockchainType.Tron, "Tron", null), TokenType.Native, 6)
+        val rune = Token(Coin("thorchain", "THORChain", "RUNE"), Blockchain(BlockchainType.Thorchain, "THORChain", null), TokenType.Native, 8)
+        val doge = Token(Coin("dogecoin", "Dogecoin", "DOGE"), Blockchain(BlockchainType.Dogecoin, "Dogecoin", null), TokenType.Native, 8)
+
+        val catalogAssets = mapOf(
+            zec to "ZEC.ZEC",
+            nonNativeZec to "ZEC.WZEC",
+            btc to "BTC.BTC",
+            eth to "ETH.ETH",
+            usdc to "ETH.USDC-0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            sol to "SOL.SOL",
+            xrp to "XRP.XRP",
+            trx to "TRON.TRX",
+            rune to "THOR.RUNE",
+            doge to "DOGE.DOGE",
+        )
+
+        val capturedRequests = mutableListOf<UnstoppableAPI.Request.Rate>()
+        val fakeApi = object : FakeApi() {
+            override suspend fun rate(
+                request: UnstoppableAPI.Request.Rate,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Rate {
+                capturedRequests.add(request)
+                return UnstoppableAPI.Response.Rate(
+                    routes = request.providers.orEmpty().map { providerId ->
+                        sampleRoute(provider = providerId, expectedBuyAmount = "0.00315").copy(
+                            sellAsset = request.sellAsset,
+                            buyAsset = request.buyAsset,
+                        )
+                    }
+                )
+            }
+        }
+
+        val thorChain = USwapProvider(
+            UProvider.ThorChain,
+            supportsSourceToken = MultiSwapProviderRegistry::supportsThorChainDepositSource,
+            api = fakeApi,
+        ).apply { seedForTesting(assets = catalogAssets) }
+        val memoless = USwapProvider(
+            UProvider.ThorChainMemoless,
+            supportsSourceToken = MultiSwapProviderRegistry::supportsThorChainMemolessSource,
+            api = fakeApi,
+        ).apply { seedForTesting(assets = catalogAssets) }
+        val maya = USwapProvider(UProvider.Maya, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val near = USwapProvider(UProvider.Near, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+        val houdini = USwapProvider(UProvider.HoudiniPrivate, api = fakeApi).apply { seedForTesting(assets = catalogAssets) }
+
+        // Native ZEC sells are supported across buy assets.
+        assertTrue(memoless.supports(zec, btc))
+        assertTrue(memoless.supports(zec, eth))
+        assertTrue(memoless.supports(zec, usdc))
+        assertTrue(memoless.supports(zec, sol))
+        assertTrue(memoless.supports(zec, xrp))
+        assertTrue(memoless.supports(zec, trx))
+        assertTrue(memoless.supports(zec, rune))
+
+        // Every non-ZEC sell (and non-native ZEC token) is rejected so u_THORCHAIN is never duplicated.
+        for (nonZecSell in listOf(btc, eth, usdc, sol, xrp, trx, rune, doge, nonNativeZec)) {
+            assertFalse("u_THORCHAIN_MEMOLESS must not support ${nonZecSell.coin.code} sells", memoless.supports(nonZecSell, btc))
+            assertFalse("u_THORCHAIN_MEMOLESS must not support ${nonZecSell.coin.code} -> ZEC", memoless.supports(nonZecSell, zec))
+        }
+
+        // Active in registry and NOT retired.
+        assertTrue(MultiSwapProviderRegistry.allProviders.any { it.id == "u_THORCHAIN_MEMOLESS" })
+        assertFalse(MultiSwapProviderRegistry.retiredProviders.any { it.id == "u_THORCHAIN_MEMOLESS" })
+
+        // ZEC -> BTC batches THORCHAIN_MEMOLESS alongside MAYACHAIN, NEAR, HOUDINI_PRIVATE (and excludes THORCHAIN).
+        val allTestProviders = listOf(thorChain, memoless, maya, near, houdini)
+        val zecSupported = allTestProviders.filter { it.supports(zec, btc) }
+        val zecQuotes = SwapQuoteService.fetchQuotes(
+            supportedProviders = zecSupported,
+            tokenIn = zec,
+            tokenOut = btc,
+            amountIn = BigDecimal("5"),
+            sessionId = "sess-zec-sell",
+        )
+        assertEquals(1, capturedRequests.size)
+        assertEquals(setOf("THORCHAIN_MEMOLESS", "MAYACHAIN", "NEAR", "HOUDINI_PRIVATE"), capturedRequests.last().providers)
+        assertEquals(setOf("u_THORCHAIN_MEMOLESS", "u_MAYACHAIN", "u_NEAR", "u_HOUDINI_PRIVATE"), zecQuotes.map { it.provider.id }.toSet())
+
+        // BTC -> ETH includes THORCHAIN and excludes THORCHAIN_MEMOLESS from /v3/rate.
+        val btcSupported = allTestProviders.filter { it.supports(btc, eth) }
+        SwapQuoteService.fetchQuotes(
+            supportedProviders = btcSupported,
+            tokenIn = btc,
+            tokenOut = eth,
+            amountIn = BigDecimal("0.1"),
+            sessionId = "sess-btc-sell",
+        )
+        assertEquals(2, capturedRequests.size)
+        assertTrue("THORCHAIN" in capturedRequests.last().providers.orEmpty())
+        assertFalse("THORCHAIN_MEMOLESS" in capturedRequests.last().providers.orEmpty())
+    }
+
+    @Test
+    fun `u_THORCHAIN_MEMOLESS enforces transparent ZEC policies and maps explorer URL to thorchain net`() {
+        assertEquals(
+            "https://thorchain.net/tx/zecTxHash123",
+            SwapInfoViewModel.buildProviderTxUrl("u_THORCHAIN_MEMOLESS", "zecTxHash123", "t1deposit"),
+        )
+        assertFalse(UProvider.ThorChainMemoless.acceptsUnifiedZcashRefund)
+        assertTrue(UProvider.ThorChainMemoless.supportsSimpleUtxoTransactions)
+
+        val zec = Token(Coin("zcash", "Zcash", "ZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Native, 8)
+        val quoteWithoutRules = SwapQuote(
+            amountOut = BigDecimal("5"),
+            tokenIn = eth,
+            tokenOut = zec,
+            amountIn = BigDecimal.ONE,
+            actionRequired = null,
+            estimationTime = 60L,
+            extraData = USwapProvider.SwapQuoteExtraData(sampleRoute("THORCHAIN_MEMOLESS", "5")),
+        )
+        val executionTypes = SwapExecutionTypes(
+            mapOf("THORCHAIN_MEMOLESS" to "transfer", "THORCHAIN" to "thorchain_deposit", "MAYACHAIN" to "thorchain_deposit")
+        )
+        assertFalse(executionTypes.deliversShieldedZcash("u_THORCHAIN_MEMOLESS"))
+        assertTrue(SwapProviderInfoManager.zcashTransparentRecipientOnly("u_THORCHAIN_MEMOLESS", quoteWithoutRules, executionTypes))
+        assertTrue(
+            SwapProviderInfoManager.zcashTransparentRecipientOnly(
+                "u_THORCHAIN_MEMOLESS",
+                quoteWithoutRules,
+                SwapExecutionTypes(mapOf("THORCHAIN_MEMOLESS" to "thorchain_deposit")),
+            )
+        )
+    }
+
+    @Test
+    fun `u_THORCHAIN_MEMOLESS commit preserves exact 8-decimal zatoshi amount and rebuilds plain ZEC transfer against real deposit address`() = runBlocking {
+        val zec = Token(Coin("zcash", "Zcash", "ZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Native, 8)
+        val btc = Token(Coin("bitcoin", "Bitcoin", "BTC"), Blockchain(BlockchainType.Bitcoin, "Bitcoin", null), TokenType.Native, 8)
+        val stubAddress = "t1StubVaultAddressOnlyForEstimate"
+        val realVault = "t1RealThorchainVaultAddress999999"
+
+        val commitJson = """
+            {
+              "status": "ok",
+              "uuid": "memoless-order-42",
+              "sellAmount": "4.99912345",
+              "expectedBuyAmount": "0.00315",
+              "minBuyAmount": "0.00310",
+              "replayed": false,
+              "meta": {
+                "thorchain": {
+                  "memoless": {
+                    "reference": "12345",
+                    "registrationHash": "TXREGHASH"
+                  }
+                }
+              },
+              "execution": {
+                "method": "transfer",
+                "chain": "ZEC",
+                "depositAddress": "$realVault",
+                "amount": "4.99912345",
+                "asset": "ZEC.ZEC"
+              }
+            }
+        """.trimIndent()
+        val parsedCommit = com.google.gson.Gson().fromJson(commitJson, UnstoppableAPI.Response.Commit::class.java)
+
+        val fakeApi = object : FakeApi() {
+            override suspend fun commit(
+                request: UnstoppableAPI.Request.Commit,
+                sessionId: String?,
+            ): UnstoppableAPI.Response.Commit = parsedCommit
+        }
+
+        val provider = USwapProvider(
+            UProvider.ThorChainMemoless,
+            supportsSourceToken = MultiSwapProviderRegistry::supportsThorChainMemolessSource,
+            api = fakeApi,
+        )
+
+        val previewRoute = sampleRoute("THORCHAIN_MEMOLESS", "0.00315").copy(
+            sellAsset = "ZEC.ZEC",
+            buyAsset = "BTC.BTC",
+            minBuyAmount = BigDecimal("0.00310"),
+            previewToken = "tok-memoless-ok",
+            stubDepositAddress = stubAddress,
+            execution = null,
+            meta = UnstoppableAPI.Response.Route.Meta(
+                thorchain = UnstoppableAPI.Response.Route.Meta.Thorchain(
+                    memoless = UnstoppableAPI.Response.Route.Meta.Thorchain.Memoless(
+                        requestedAmount = "5",
+                        quotedAmount = "4.999",
+                        maxReduction = "0.001",
+                    )
+                )
+            ),
+        )
+
+        val finalQuote = SwapFinalQuote(
+            tokenIn = zec,
+            tokenOut = btc,
+            amountIn = BigDecimal("5"),
+            amountOut = BigDecimal("0.00315"),
+            amountOutMin = BigDecimal("0.00310"),
+            sendTransactionData = SendTransactionData.Zcash.Regular(address = stubAddress, amount = BigDecimal("5"), memo = ""),
+            priceImpact = null,
+            fields = emptyList(),
+            estimatedTime = 60L,
+            slippage = BigDecimal.ONE,
+            providerSwapId = null,
+            fromAsset = "ZEC.ZEC",
+            toAsset = "BTC.BTC",
+            depositAddress = null,
+            depositMemo = null,
+            approvalSpender = null,
+            providerContext = USwapProvider.PreviewContext(
+                previewToken = "tok-memoless-ok",
+                route = previewRoute,
+                tokenIn = zec,
+                amountIn = BigDecimal("5"),
+                sessionId = "sess-memoless-1",
+            ),
+        )
+
+        val commitment = provider.commit(finalQuote)
+        assertEquals("memoless-order-42", commitment.providerSwapId)
+        assertEquals("sess-memoless-1", commitment.sessionId)
+        assertEquals(BigDecimal("4.99912345"), commitment.quote.amountIn)
+        assertEquals(499_912_345L, commitment.quote.amountIn.movePointRight(8).longValueExact())
+        assertEquals(realVault, commitment.quote.depositAddress)
+        assertNull(commitment.quote.depositMemo)
+        assertNull(commitment.quote.providerContext)
+
+        val zecData = commitment.quote.sendTransactionData as SendTransactionData.Zcash.Regular
+        assertEquals(realVault, zecData.address)
+        assertEquals(BigDecimal("4.99912345"), zecData.amount)
+        assertEquals(499_912_345L, zecData.amount.movePointRight(8).longValueExact())
+        assertEquals("", zecData.memo)
+
+        // Harmless trailing zeros (> 8 raw scale, <= 8 effective scale) are accepted and normalized to <= 8 decimals.
+        val normalizedWithTrailingZero = USwapProvider.resolveCommittedTransferAmount(
+            previewedAmountIn = BigDecimal("5"),
+            executionAmountRaw = "4.999123450",
+            commitSellAmount = null,
+            requireExecutionAmount = true,
+            maxDecimals = 8,
+        )
+        assertEquals(BigDecimal("4.99912345"), normalizedWithTrailingZero)
+        assertEquals(8, normalizedWithTrailingZero.scale())
+
+        val normalizedWholeTrailingZeros = USwapProvider.resolveCommittedTransferAmount(
+            previewedAmountIn = BigDecimal("5"),
+            executionAmountRaw = "5.000000000",
+            commitSellAmount = null,
+            requireExecutionAmount = true,
+            maxDecimals = 8,
+        )
+        assertEquals(BigDecimal("5"), normalizedWholeTrailingZeros)
+        assertEquals(0, normalizedWholeTrailingZeros.scale())
+
+        val normalizedHundredTrailingZeros = USwapProvider.resolveCommittedTransferAmount(
+            previewedAmountIn = BigDecimal("500"),
+            executionAmountRaw = "500.000000000",
+            commitSellAmount = null,
+            requireExecutionAmount = true,
+            maxDecimals = 8,
+        )
+        assertEquals(BigDecimal("500"), normalizedHundredTrailingZeros)
+        assertEquals(0, normalizedHundredTrailingZeros.scale())
+
+        // End-to-end commit with harmless trailing zeros ("4.999123450" and "5.000000000") succeeds and normalizes.
+        for ((rawAmount, expectedNormalized, expectedZatoshi) in listOf(
+            Triple("4.999123450", BigDecimal("4.99912345"), 499_912_345L),
+            Triple("5.000000000", BigDecimal("5"), 500_000_000L),
+        )) {
+            val tzProvider = USwapProvider(
+                UProvider.ThorChainMemoless,
+                supportsSourceToken = MultiSwapProviderRegistry::supportsThorChainMemolessSource,
+                api = object : FakeApi() {
+                    override suspend fun commit(
+                        request: UnstoppableAPI.Request.Commit,
+                        sessionId: String?,
+                    ): UnstoppableAPI.Response.Commit = parsedCommit.copy(
+                        sellAmount = BigDecimal(rawAmount),
+                        execution = parsedCommit.execution?.copy(amount = rawAmount),
+                    )
+                },
+            )
+            val tzCommit = tzProvider.commit(
+                finalQuote.copy(
+                    providerContext = USwapProvider.PreviewContext(
+                        previewToken = "tok-tz-$rawAmount",
+                        route = previewRoute.copy(previewToken = "tok-tz-$rawAmount"),
+                        tokenIn = zec,
+                        amountIn = BigDecimal("5"),
+                        sessionId = "sess-tz",
+                    )
+                )
+            )
+            assertEquals(expectedNormalized, tzCommit.quote.amountIn)
+            val tzData = tzCommit.quote.sendTransactionData as SendTransactionData.Zcash.Regular
+            assertEquals(expectedNormalized, tzData.amount)
+            assertEquals(expectedZatoshi, tzData.amount.movePointRight(8).longValueExact())
+        }
+    }
+
+    @Test
+    fun `u_THORCHAIN_MEMOLESS commit rejects missing, non-positive, increased, sub-zatoshi, attachment, or missing-execution payloads`() = runBlocking {
+        val zec = Token(Coin("zcash", "Zcash", "ZEC"), Blockchain(BlockchainType.Zcash, "Zcash", null), TokenType.Native, 8)
+        val btc = Token(Coin("bitcoin", "Bitcoin", "BTC"), Blockchain(BlockchainType.Bitcoin, "Bitcoin", null), TokenType.Native, 8)
+        val realVault = "t1RealThorchainVaultAddress999999"
+
+        fun makeFinalQuote(token: String) = SwapFinalQuote(
+            tokenIn = zec,
+            tokenOut = btc,
+            amountIn = BigDecimal("5"),
+            amountOut = BigDecimal("0.00315"),
+            amountOutMin = BigDecimal("0.00310"),
+            sendTransactionData = SendTransactionData.Zcash.Regular("t1Stub", BigDecimal("5"), ""),
+            priceImpact = null,
+            fields = emptyList(),
+            estimatedTime = 60L,
+            slippage = BigDecimal.ONE,
+            providerSwapId = null,
+            fromAsset = "ZEC.ZEC",
+            toAsset = "BTC.BTC",
+            depositAddress = null,
+            depositMemo = null,
+            approvalSpender = null,
+            providerContext = USwapProvider.PreviewContext(
+                previewToken = token,
+                route = sampleRoute("THORCHAIN_MEMOLESS", "0.00315").copy(
+                    sellAsset = "ZEC.ZEC",
+                    buyAsset = "BTC.BTC",
+                    minBuyAmount = BigDecimal("0.00310"),
+                    previewToken = token,
+                    stubDepositAddress = "t1Stub",
+                    execution = null,
+                ),
+                tokenIn = zec,
+                amountIn = BigDecimal("5"),
+                sessionId = "sess-reject",
+            ),
+        )
+
+        fun transferExecution(
+            amount: String?,
+            attachment: UnstoppableAPI.Response.Attachment? = null,
+            chain: String? = "ZEC",
+            depositAddress: String? = realVault,
+            method: String = "transfer",
+        ) = UnstoppableAPI.Response.Execution(
+            method = method,
+            chain = chain,
+            transactions = null,
+            approval = null,
+            depositAddress = depositAddress,
+            amount = amount,
+            asset = "ZEC.ZEC",
+            attachment = attachment,
+            unsignedTx = null,
+            protocol = null,
+            inboundAddress = null,
+            memo = null,
+            delivery = null,
+        )
+
+        suspend fun commitWith(commitResponse: UnstoppableAPI.Response.Commit, token: String): SwapCommitFailedException {
+            val provider = USwapProvider(
+                UProvider.ThorChainMemoless,
+                supportsSourceToken = MultiSwapProviderRegistry::supportsThorChainMemolessSource,
+                api = object : FakeApi() {
+                    override suspend fun commit(
+                        request: UnstoppableAPI.Request.Commit,
+                        sessionId: String?,
+                    ): UnstoppableAPI.Response.Commit = commitResponse
+                },
+            )
+            val thrown = runCatching { provider.commit(makeFinalQuote(token)) }.exceptionOrNull()
+            assertTrue("Expected SwapCommitFailedException for $token but got $thrown", thrown is SwapCommitFailedException)
+            return thrown as SwapCommitFailedException
+        }
+
+        // 1. Missing execution.amount (even if commit.sellAmount is present!)
+        val missingAmount = commitWith(
+            UnstoppableAPI.Response.Commit(
+                status = "ok",
+                uuid = "u1",
+                sellAmount = BigDecimal("4.99912345"),
+                execution = transferExecution(amount = null),
+            ),
+            "tok-missing-amount",
+        )
+        assertEquals(SwapCommitFailure.Failed, missingAmount.failure)
+
+        // 2. Blank execution.amount
+        val blankAmount = commitWith(
+            UnstoppableAPI.Response.Commit(
+                status = "ok",
+                uuid = "u2",
+                execution = transferExecution(amount = "   "),
+            ),
+            "tok-blank-amount",
+        )
+        assertEquals(SwapCommitFailure.Failed, blankAmount.failure)
+
+        // 3. Non-positive execution.amount
+        for (bad in listOf("0", "0.00000000", "-0.001")) {
+            val err = commitWith(
+                UnstoppableAPI.Response.Commit(
+                    status = "ok",
+                    uuid = "u-nonpos-$bad",
+                    execution = transferExecution(amount = bad),
+                ),
+                "tok-nonpos-$bad",
+            )
+            assertEquals(SwapCommitFailure.Failed, err.failure)
+        }
+
+        // 4. Amount increased above previewed context.amountIn
+        val raised = commitWith(
+            UnstoppableAPI.Response.Commit(
+                status = "ok",
+                uuid = "u4",
+                execution = transferExecution(amount = "5.00000001"),
+            ),
+            "tok-raised",
+        )
+        assertEquals(SwapCommitFailure.RateChanged, raised.failure)
+
+        // 5. Genuine sub-zatoshi precision (> 8 effective decimal places that would silently truncate)
+        for (subZatoshi in listOf("4.999123456", "5.000000001", "0.000000001")) {
+            val err = commitWith(
+                UnstoppableAPI.Response.Commit(
+                    status = "ok",
+                    uuid = "u-sub-$subZatoshi",
+                    execution = transferExecution(amount = subZatoshi),
+                ),
+                "tok-sub-$subZatoshi",
+            )
+            assertEquals(SwapCommitFailure.Failed, err.failure)
+        }
+
+        // 6. Any non-null attachment (text, empty text, destination_tag)
+        for (att in listOf(
+            UnstoppableAPI.Response.Attachment("text", "memo-123"),
+            UnstoppableAPI.Response.Attachment("text", ""),
+            UnstoppableAPI.Response.Attachment("destination_tag", "12345"),
+        )) {
+            val err = commitWith(
+                UnstoppableAPI.Response.Commit(
+                    status = "ok",
+                    uuid = "u-att-${att.type}-${att.value}",
+                    execution = transferExecution(amount = "4.99912345", attachment = att),
+                ),
+                "tok-att-${att.type}-${att.value}",
+            )
+            assertEquals(SwapCommitFailure.Failed, err.failure)
+        }
+
+        // 7. Missing execution altogether
+        val noExec = commitWith(
+            UnstoppableAPI.Response.Commit(status = "ok", uuid = "u7", execution = null),
+            "tok-no-exec",
+        )
+        assertEquals(SwapCommitFailure.Failed, noExec.failure)
+
+        // 8. Missing, blank, or mismatched execution.chain and blank deposit address
+        for (badChain in listOf(null, "", "   ", "BTC")) {
+            val err = commitWith(
+                UnstoppableAPI.Response.Commit(
+                    status = "ok",
+                    uuid = "u8-${badChain ?: "null"}",
+                    execution = transferExecution(amount = "4.99912345", chain = badChain),
+                ),
+                "tok-bad-chain-${badChain ?: "null"}",
+            )
+            assertEquals(SwapCommitFailure.Failed, err.failure)
+        }
+
+        val blankAddr = commitWith(
+            UnstoppableAPI.Response.Commit(
+                status = "ok",
+                uuid = "u9",
+                execution = transferExecution(amount = "4.99912345", depositAddress = "   "),
+            ),
+            "tok-blank-addr",
+        )
+        assertEquals(SwapCommitFailure.Failed, blankAddr.failure)
     }
 
     private class FakeDirectProvider(

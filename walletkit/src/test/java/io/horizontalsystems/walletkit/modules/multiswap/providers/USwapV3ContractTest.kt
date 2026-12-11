@@ -277,6 +277,89 @@ class USwapV3ContractTest {
         )
     }
 
+    @Test
+    fun `THORCHAIN_MEMOLESS preview and commit parse meta thorchain memoless fields and merge cleanly`() {
+        val previewJson = """
+            {
+              "providers": ["THORCHAIN_MEMOLESS"],
+              "sellAsset": "ZEC.ZEC",
+              "buyAsset": "BTC.BTC",
+              "sellAmount": "5",
+              "expectedBuyAmount": "0.00315",
+              "minBuyAmount": "0.00310",
+              "previewToken": "tok-memoless-zec",
+              "stubDepositAddress": "t1StubVaultAddressForFeeEstimateOnly",
+              "addressRules": {
+                "refund": { "transparent": true, "tex": true },
+                "source": { "transparent": true, "sameAsRefund": false }
+              },
+              "meta": {
+                "thorchain": {
+                  "slippageBps": 15,
+                  "totalBps": 25,
+                  "memoless": {
+                    "requestedAmount": "5",
+                    "quotedAmount": "4.999",
+                    "maxReduction": "0.001"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val commitJson = """
+            {
+              "status": "ok",
+              "uuid": "memoless-uuid-001",
+              "sellAmount": "4.99912345",
+              "expectedBuyAmount": "0.00315",
+              "minBuyAmount": "0.00310",
+              "replayed": false,
+              "meta": {
+                "thorchain": {
+                  "memoless": {
+                    "reference": "12345",
+                    "registrationHash": "ABCDEF1234567890"
+                  }
+                }
+              },
+              "execution": {
+                "method": "transfer",
+                "chain": "ZEC",
+                "depositAddress": "t1RealThorchainVaultAddress",
+                "amount": "4.99912345",
+                "asset": "ZEC.ZEC"
+              }
+            }
+        """.trimIndent()
+
+        val preview = gson.fromJson(previewJson, UnstoppableAPI.Response.Route::class.java)
+        assertNull(preview.execution)
+        assertEquals("t1StubVaultAddressForFeeEstimateOnly", preview.stubDepositAddress)
+        assertEquals("5", preview.meta?.thorchain?.memoless?.requestedAmount)
+        assertEquals("4.999", preview.meta?.thorchain?.memoless?.quotedAmount)
+        assertEquals("0.001", preview.meta?.thorchain?.memoless?.maxReduction)
+
+        val commit = gson.fromJson(commitJson, UnstoppableAPI.Response.Commit::class.java)
+        assertEquals("4.99912345", commit.execution?.amount)
+        assertEquals("12345", commit.meta?.thorchain?.memoless?.reference)
+        assertEquals("ABCDEF1234567890", commit.meta?.thorchain?.memoless?.registrationHash)
+
+        val merged = preview.merging(commit)
+        assertNull(merged.previewToken)
+        assertNull(merged.stubDepositAddress)
+        assertEquals("memoless-uuid-001", merged.uuid)
+        assertEquals("t1RealThorchainVaultAddress", merged.execution?.resolvedDepositAddress())
+        assertEquals("4.99912345", merged.execution?.amount)
+        assertEquals("5", merged.meta?.thorchain?.memoless?.requestedAmount)
+        assertEquals("4.999", merged.meta?.thorchain?.memoless?.quotedAmount)
+        assertEquals("0.001", merged.meta?.thorchain?.memoless?.maxReduction)
+        assertEquals("12345", merged.meta?.thorchain?.memoless?.reference)
+        assertEquals("ABCDEF1234567890", merged.meta?.thorchain?.memoless?.registrationHash)
+        assertEquals(15, merged.meta?.thorchain?.slippageBps)
+        assertEquals(25, merged.meta?.thorchain?.totalBps)
+    }
+
     private fun httpException(code: Int, body: String): retrofit2.HttpException {
         val response = retrofit2.Response.error<Any>(code, body.toResponseBody("application/json".toMediaType()))
         return retrofit2.HttpException(response)

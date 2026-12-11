@@ -1,7 +1,6 @@
 package io.horizontalsystems.walletkit.modules.multiswap.sendtransaction
 
 import cash.z.ecc.android.sdk.ext.convertZatoshiToZec
-import cash.z.ecc.android.sdk.ext.convertZecToZatoshi
 import cash.z.ecc.android.sdk.model.Zatoshi
 import cash.z.ecc.android.sdk.model.Proposal
 import io.horizontalsystems.walletkit.core.App
@@ -78,11 +77,12 @@ class SendTransactionServiceZcash(
         fee = null
         try {
             proposal = adapter.createProposal(outputs)
-            fee = proposal?.totalFeeRequired()?.convertZatoshiToZec()
+            fee = proposal?.totalFeeRequired()?.convertZatoshiToZec(ZcashAdapter.ZEC_DECIMALS)
         } catch (e: Throwable) {
             val message = e.message
-            maxSendable = maxSendableZatoshi(message, amount.convertZecToZatoshi().value)
-                ?.let { Zatoshi(it).convertZatoshiToZec() }
+            val amountZatoshi = runCatching { ZcashAdapter.exactZatoshi(amount).value }.getOrNull()
+            maxSendable = amountZatoshi?.let { maxSendableZatoshi(message, it) }
+                ?.let { Zatoshi(it).convertZatoshiToZec(ZcashAdapter.ZEC_DECIMALS) }
             error = if (message != null && message.contains("Insufficient balance", ignoreCase = true)) {
                 InsufficientBalance(feeToken.coinCodeWithNetwork)
             } else {

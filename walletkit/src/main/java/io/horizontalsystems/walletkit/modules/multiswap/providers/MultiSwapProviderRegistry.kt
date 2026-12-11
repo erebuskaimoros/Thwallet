@@ -2,6 +2,7 @@ package io.horizontalsystems.walletkit.modules.multiswap.providers
 
 import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.marketkit.models.Token
+import io.horizontalsystems.marketkit.models.TokenType
 import io.horizontalsystems.walletkit.core.chain.ChainRegistry
 import io.horizontalsystems.walletkit.core.isEvm
 import io.horizontalsystems.walletkit.modules.multiswap.history.AllBridgeTracker
@@ -14,19 +15,37 @@ object MultiSwapProviderRegistry {
      * - Bitcoin-family UTXO (`utxo_op_return` -> local OP_RETURN deposit with DOGE P2PKH filter)
      * - THORChain / Maya settlement chains (`cosmos_memo` -> local `MsgDeposit` / `MsgSend`,
      *   including THORChain Secured Assets)
-     * - Tron (`unsignedTx` `kind == "tron"` -> `SendTransactionData.Tron.WithCreateTransaction`)
+     * - Tron (`unsignedTx` `kind == "tron"` -> strictly validated protobuf + `txID` ->
+     *   `SendTransactionData.Tron.WithCreateTransaction` preserving `raw_data.data`)
+     * - Native Solana (`TokenType.Native` only -> locally built Legacy wire tx with SystemProgram
+     *   `Transfer` + SPL Memo v2, or validated server-built `kind == "solana"`)
+     * - Native XRP (`TokenType.Native` only -> local `XrpKit.sendXrp` payment carrying XRPL `Memos`)
      *
-     * Deliberately excludes sell chains that cannot sign a THORChain vault deposit locally:
+     * Deliberately excludes sell sources that cannot sign a THORChain vault deposit locally:
      * - [BlockchainType.Zcash]: THORChain publishes no `shieldedMemoAddress` (unlike Maya) and
-     *   `ZcashAdapter` cannot build transparent OP_RETURN deposits; ZEC remains supported on the
-     *   buy side (transparent/TEX destination only).
-     * - [BlockchainType.Xrp]: XRP payments carry no vault deposit memo or raw signed tx.
-     * - Other non-vault-deposit chains (`Solana`, `Ton`, `Stellar`, `Near`, `Monero`, `Zano`).
+     *   `ZcashAdapter` cannot build transparent OP_RETURN deposits; native ZEC sells use
+     *   [UProvider.ThorChainMemoless] instead, while ZEC remains supported on the buy side
+     *   (transparent/TEX destination only).
+     * - Non-native Solana SPL tokens and XRPL issued tokens (THORChain lists only `SOL.SOL` and `XRP.XRP`).
+     * - Other non-vault-deposit chains (`Ton`, `Stellar`, `Near`, `Monero`, `Zano`).
      */
     internal fun supportsThorChainDepositSource(token: Token): Boolean {
         val chain = token.blockchainType
-        return chain.isEvm || chain in thorChainDepositSourceChains
+        return when {
+            chain.isEvm -> true
+            chain in thorChainDepositSourceChains -> true
+            chain == BlockchainType.Solana -> token.type == TokenType.Native
+            chain == BlockchainType.Xrp -> token.type == TokenType.Native
+            else -> false
+        }
     }
+
+    /**
+     * Scopes [UProvider.ThorChainMemoless] (`u_THORCHAIN_MEMOLESS`) to native ZEC sells only so
+     * it fills the ZEC sell gap without duplicating [UProvider.ThorChain] on other chains.
+     */
+    internal fun supportsThorChainMemolessSource(token: Token): Boolean =
+        token.blockchainType == BlockchainType.Zcash && token.type == TokenType.Native
 
     private val thorChainDepositSourceChains = setOf(
         BlockchainType.Bitcoin,
@@ -41,7 +60,7 @@ object MultiSwapProviderRegistry {
     )
 
     val allProviders: List<IMultiSwapProvider> = listOf(
-        // THORChain Aggregator v3 providers (13 active; THORCHAIN_MEMOLESS omitted for now).
+        // THORChain Aggregator v3 providers (14 active; THORCHAIN_MEMOLESS scoped to native ZEC sells only).
         USwapProvider(UProvider.Near),
         USwapProvider(UProvider.Barter),
         USwapProvider(UProvider.Circle),
@@ -54,6 +73,7 @@ object MultiSwapProviderRegistry {
             shouldIncludeSourceAddress = { it.blockchainType.isEvm || it.blockchainType == BlockchainType.Stellar },
         ),
         USwapProvider(UProvider.ThorChain, supportsSourceToken = ::supportsThorChainDepositSource),
+        USwapProvider(UProvider.ThorChainMemoless, supportsSourceToken = ::supportsThorChainMemolessSource),
         // An XRP payment carries no memo, so an XRP sell cannot fund a vault deposit locally:
         // the vault-settled card does not offer it.
         USwapProvider(UProvider.Maya, supportsSourceToken = { it.blockchainType != BlockchainType.Xrp }),
@@ -93,7 +113,6 @@ object MultiSwapProviderRegistry {
             RetiredSwapProvider("u_AQUARIUS", "Aquarius", SwapProviderType.DEX, singleTransactionSwap = true),
             RetiredSwapProvider("u_STELLARBROKER", "StellarBroker", SwapProviderType.DEX, singleTransactionSwap = true),
             RetiredSwapProvider("u_NEAR_CONFIDENTIAL", "Near Confidential", SwapProviderType.DEX, singleTransactionSwap = false),
-            RetiredSwapProvider("u_THORCHAIN_MEMOLESS", "THORChain Memoless", SwapProviderType.DEX, singleTransactionSwap = false),
         )
 
     /**

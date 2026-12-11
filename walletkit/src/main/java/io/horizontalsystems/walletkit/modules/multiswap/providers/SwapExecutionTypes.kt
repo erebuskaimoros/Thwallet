@@ -13,12 +13,12 @@ data class SwapExecutionTypes(
      * receiver when route-level `addressRules` is unavailable.
      *
      * Only Maya (`MAYACHAIN`) among vault-settled (`thorchain_deposit`) providers pays unified
-     * ZEC receivers; THORChain (`THORCHAIN`) pays transparent/TEX ZEC addresses only and MUST
-     * NEVER be treated as shielded-capable.
+     * ZEC receivers; THORChain (`THORCHAIN`, `THORCHAIN_MEMOLESS`) pays transparent/TEX ZEC
+     * addresses only and MUST NEVER be treated as shielded-capable.
      */
     fun deliversShieldedZcash(providerId: String): Boolean {
         val serverId = SwapSuspensionIndex.serverId(providerId)
-        if (serverId == UProvider.ThorChain.id) return false
+        if (serverId == UProvider.ThorChain.id || serverId == UProvider.ThorChainMemoless.id) return false
         return byProvider[serverId] == ThorChainDepositRoute.METHOD
     }
 

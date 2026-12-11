@@ -19,6 +19,7 @@ class ZcashSellAddressesTest {
     fun `a ZEC sell names no source address when the provider takes no unified refund`() = runBlocking {
         val providers = listOf(
             UProvider.ThorChain,
+            UProvider.ThorChainMemoless,
             UProvider.HoudiniPrivate,
             UProvider.Barter,
             UProvider.Circle,
@@ -167,5 +168,52 @@ class ZcashSellAddressesTest {
         assertThrows(SwapError.TransparentZcashRequired::class.java) {
             ZcashSellAddresses.validateDestination("u1unified", mayaUtxo)
         }
+    }
+
+    @Test
+    fun `THORCHAIN_MEMOLESS ZEC sells always use transparent refund with no sourceAddress and transparent destination rule`(): Unit = runBlocking {
+        // Live api.thorchain.org/v3/rate returns refund: transparent|tex and source: transparent (sameAsRefund: false).
+        val liveMemolessRules = UnstoppableAPI.Response.AddressRules(
+            refund = UnstoppableAPI.Response.AddressRule(transparent = true, tex = true),
+            source = UnstoppableAPI.Response.AddressRule(transparent = true, sameAsRefund = false),
+        )
+        val resolvedLive = ZcashSellAddresses.resolve(
+            provider = UProvider.ThorChainMemoless,
+            transparentAddress = { transparent },
+            shieldedOnlyAddress = { throw AssertionError("THORCHAIN_MEMOLESS must never request shielded refund address") },
+            addressRules = liveMemolessRules,
+        )
+        assertEquals(transparent, resolvedLive.refund)
+        assertNull("THORCHAIN_MEMOLESS transfer preview must omit sourceAddress on ZEC", resolvedLive.source)
+
+        // Even if server erroneously claims unified refund, THORCHAIN_MEMOLESS stays transparent with no sourceAddress.
+        val erroneousUnifiedRules = UnstoppableAPI.Response.AddressRules(
+            refund = UnstoppableAPI.Response.AddressRule(
+                unified = UnstoppableAPI.Response.UnifiedRule(receivers = listOf("orchard", "sapling")),
+                transparent = true,
+            ),
+            source = UnstoppableAPI.Response.AddressRule(sameAsRefund = true),
+        )
+        val resolvedClamped = ZcashSellAddresses.resolve(
+            provider = UProvider.ThorChainMemoless,
+            transparentAddress = { transparent },
+            shieldedOnlyAddress = { throw AssertionError("THORCHAIN_MEMOLESS must never request shielded refund address") },
+            addressRules = erroneousUnifiedRules,
+        )
+        assertEquals(transparent, resolvedClamped.refund)
+        assertNull(resolvedClamped.source)
+
+        // THORCHAIN_MEMOLESS is never shielded-destination capable.
+        val destRule = ZcashSellAddresses.effectiveDestinationRule(
+            provider = UProvider.ThorChainMemoless,
+            serverRule = null,
+            fallbackAllowsUnified = true,
+        )
+        ZcashSellAddresses.validateDestination("t1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU", destRule)
+        ZcashSellAddresses.validateDestination("tex1qexample", destRule)
+        assertThrows(SwapError.TransparentZcashRequired::class.java) {
+            ZcashSellAddresses.validateDestination("u1unified", destRule)
+        }
+        Unit
     }
 }

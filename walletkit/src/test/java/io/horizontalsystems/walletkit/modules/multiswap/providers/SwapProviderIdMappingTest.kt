@@ -48,12 +48,16 @@ class SwapProviderIdMappingTest {
 
         assertEquals("Active providers must have unique ids", activeIds.distinct(), activeIds)
         assertTrue("u_THORCHAIN must be active", "u_${UProvider.ThorChain.id}" in activeIds)
+        assertTrue("u_THORCHAIN_MEMOLESS must be active", "u_${UProvider.ThorChainMemoless.id}" in activeIds)
+        assertFalse("u_THORCHAIN_MEMOLESS must not be in retiredProviders", "u_${UProvider.ThorChainMemoless.id}" in retiredIds)
         assertFalse("Legacy native thorchain must not be active alongside u_THORCHAIN", THORCHAIN_PROVIDER_ID in activeIds)
         assertTrue("Legacy native thorchain must remain in retiredProviders for history", THORCHAIN_PROVIDER_ID in retiredIds)
 
         assertEquals(SwapProviderType.DEX, MultiSwapProviderRegistry.providerType("u_${UProvider.ThorChain.id}"))
+        assertEquals(SwapProviderType.DEX, MultiSwapProviderRegistry.providerType("u_${UProvider.ThorChainMemoless.id}"))
         assertEquals(SwapProviderType.DEX, MultiSwapProviderRegistry.providerType(THORCHAIN_PROVIDER_ID))
         assertFalse(MultiSwapProviderRegistry.isSingleTransactionSwap("u_${UProvider.ThorChain.id}", "ethereum", "bitcoin"))
+        assertFalse(MultiSwapProviderRegistry.isSingleTransactionSwap("u_${UProvider.ThorChainMemoless.id}", "zcash", "bitcoin"))
         assertFalse(MultiSwapProviderRegistry.isSingleTransactionSwap(THORCHAIN_PROVIDER_ID, "ethereum", "bitcoin"))
 
         val unmatchedActive = activeIds.filterNot { SwapSuspensionIndex.serverId(it) in serverIds }

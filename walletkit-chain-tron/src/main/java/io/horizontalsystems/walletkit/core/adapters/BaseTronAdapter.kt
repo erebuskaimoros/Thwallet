@@ -8,10 +8,12 @@ import io.horizontalsystems.walletkit.core.managers.TronKitWrapper
 import io.horizontalsystems.walletkit.entities.transactionrecords.tron.TronTransactionRecord
 import io.horizontalsystems.tronkit.models.Address
 import io.horizontalsystems.tronkit.models.Contract
+import io.horizontalsystems.tronkit.models.RpcSource
 import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.Network
 import io.horizontalsystems.tronkit.transaction.Fee
 import io.horizontalsystems.tronkit.transaction.Signer
+import io.horizontalsystems.walletkit.core.toRawHexString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
@@ -24,6 +26,7 @@ abstract class BaseTronAdapter(
 
     val tronKit = tronKitWrapper.tronKit
     protected val signer: Signer? = tronKitWrapper.signer
+    private val rpcSource: RpcSource? = tronKitWrapper.rpcSource
 
     override val debugInfo: String
         get() = ""
@@ -59,6 +62,31 @@ abstract class BaseTronAdapter(
         if (signer == null) throw Exception()
 
         return tronKit.send(createdTransaction, signer)
+    }
+
+    override suspend fun sendRawTransaction(
+        rawTransactionJson: String,
+        createdTransaction: CreatedTransaction,
+    ): String {
+        val activeSigner = signer ?: throw IllegalStateException("Tron signer is not available")
+        if (!TronRawTransactionBroadcaster.hasRawDataMemo(rawTransactionJson)) {
+            return tronKit.send(createdTransaction, activeSigner)
+        }
+        val activeRpcSource = rpcSource ?: throw IllegalStateException("Tron RPC source is not available")
+        val signatureHex = activeSigner.sign(createdTransaction).toRawHexString()
+        val signedJson = TronRawTransactionBroadcaster.buildSignedBroadcastJson(
+            rawTransactionJson = rawTransactionJson,
+            signatureHex = signatureHex,
+        )
+        val txHash = TronRawTransactionBroadcaster.broadcastSignedTransaction(
+            baseUrl = activeRpcSource.urls.first(),
+            apiKeys = activeRpcSource.apiKeys,
+            auth = activeRpcSource.auth,
+            signedJson = signedJson,
+            fallbackTxId = createdTransaction.txID,
+        )
+        tronKit.refresh()
+        return txHash
     }
 
     override suspend fun isAddressActive(address: Address): Boolean = withContext(Dispatchers.IO) {

@@ -15,6 +15,7 @@ class SwapExecutionTypesTest {
         listOf(
             provider("MAYACHAIN", "thorchain_deposit"),
             provider("THORCHAIN", "thorchain_deposit"),
+            provider("THORCHAIN_MEMOLESS", "transfer"),
             provider("NEAR", "transfer"),
             provider("STELLAR_DEX", "signed_transaction"),
             provider("PANCAKESWAP_API", null),
@@ -29,9 +30,13 @@ class SwapExecutionTypesTest {
     }
 
     @Test
-    fun `thorchain never delivers shielded zcash despite thorchain_deposit executionType`() {
+    fun `thorchain and thorchain memoless never deliver shielded zcash`() {
         assertFalse(types.deliversShieldedZcash("u_THORCHAIN"))
         assertFalse(types.deliversShieldedZcash(THORCHAIN_PROVIDER_ID))
+        assertFalse(types.deliversShieldedZcash("u_THORCHAIN_MEMOLESS"))
+
+        val rogueTypes = SwapExecutionTypes(mapOf("THORCHAIN_MEMOLESS" to "thorchain_deposit"))
+        assertFalse(rogueTypes.deliversShieldedZcash("u_THORCHAIN_MEMOLESS"))
     }
 
     @Test

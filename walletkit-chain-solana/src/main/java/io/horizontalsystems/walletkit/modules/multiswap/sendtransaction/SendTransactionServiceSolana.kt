@@ -1,13 +1,16 @@
 package io.horizontalsystems.walletkit.modules.multiswap.sendtransaction
 
+import io.horizontalsystems.walletkit.R
 import io.horizontalsystems.walletkit.chain.solana.SolanaChainPlugin
 import io.horizontalsystems.walletkit.core.chain.ChainRegistry
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.EvmError
 import io.horizontalsystems.walletkit.core.ISendSolanaAdapter
 import io.horizontalsystems.walletkit.core.adapters.SolanaAdapter
+import io.horizontalsystems.walletkit.core.coinCodeWithNetwork
 import io.horizontalsystems.walletkit.core.ethereum.CautionViewItem
 import io.horizontalsystems.walletkit.core.isNative
+import io.horizontalsystems.walletkit.core.providers.Translator
 import io.horizontalsystems.walletkit.entities.CoinValue
 import io.horizontalsystems.walletkit.modules.amount.AmountValidator
 import io.horizontalsystems.walletkit.modules.amount.SendAmountService
@@ -38,8 +41,11 @@ class SendTransactionServiceSolana(private val token: Token) : AbstractSendTrans
         token.type.isNative,
     )
     private val solToken = App.coinManager.getToken(TokenQuery(BlockchainType.Solana, TokenType.Native)) ?: throw IllegalArgumentException()
-    private val balance = (ChainRegistry[BlockchainType.Solana] as SolanaChainPlugin).kitManager.solanaKitWrapper?.solanaKit?.balance ?: 0L
-    private val solBalance = SolanaAdapter.balanceInBigDecimal(balance, solToken.decimals) - SolanaKit.accountRentAmount
+    private val solBalance: BigDecimal
+        get() {
+            val balance = (ChainRegistry[BlockchainType.Solana] as SolanaChainPlugin).kitManager.solanaKitWrapper?.solanaKit?.balance ?: 0L
+            return SolanaAdapter.balanceInBigDecimal(balance, solToken.decimals) - SolanaKit.accountRentAmount
+        }
     private val addressService = SendSolanaAddressService()
 
     private var amountState = amountService.stateFlow.value
@@ -47,6 +53,7 @@ class SendTransactionServiceSolana(private val token: Token) : AbstractSendTrans
 
     private var fee = SolanaKit.fee
     private var rawTransaction: ByteArray? = null
+    private var rawTransactionAmount: BigDecimal? = null
     private var simpleDataSet = false
 
     override fun start(coroutineScope: CoroutineScope) {
@@ -81,6 +88,7 @@ class SendTransactionServiceSolana(private val token: Token) : AbstractSendTrans
         when (data) {
             is SendTransactionData.Solana.WithRawTransaction -> {
                 this.rawTransaction = data.rawTransaction
+                this.rawTransactionAmount = data.amount
                 fee = adapter.estimateFee(data.rawTransaction)
                 emitState()
             }
@@ -98,6 +106,9 @@ class SendTransactionServiceSolana(private val token: Token) : AbstractSendTrans
         val fullTransaction: io.horizontalsystems.solanakit.models.FullTransaction
 
         if (tmpRawTransaction != null) {
+            if (rawTransactionCautions().any { it.type == CautionViewItem.Type.Error }) {
+                throw EvmError.InsufficientBalanceWithFee
+            }
             fullTransaction = adapter.send(tmpRawTransaction)
         } else {
             val totalSolAmount = (if (token.type == TokenType.Native) amountState.amount!! else BigDecimal.ZERO) + SolanaKit.fee
@@ -107,6 +118,49 @@ class SendTransactionServiceSolana(private val token: Token) : AbstractSendTrans
         }
 
         return SendTransactionResult.Solana(txHash = fullTransaction.transaction.hash)
+    }
+
+    private fun rawTransactionCautions(): List<CautionViewItem> {
+        if (rawTransaction == null) return emptyList()
+        val amount = rawTransactionAmount ?: return emptyList()
+
+        return buildList {
+            if (token.type == TokenType.Native) {
+                if (amount + fee > solBalance) {
+                    add(
+                        CautionViewItem(
+                            title = Translator.getString(R.string.EthereumTransaction_Error_InsufficientBalance_Title),
+                            text = Translator.getString(
+                                R.string.EthereumTransaction_Error_InsufficientBalanceForFee,
+                                solToken.coinCodeWithNetwork
+                            ),
+                            type = CautionViewItem.Type.Error
+                        )
+                    )
+                }
+            } else {
+                if (amount > adapter.availableBalance) {
+                    add(
+                        CautionViewItem(
+                            title = Translator.getString(R.string.EthereumTransaction_Error_InsufficientBalance_Title),
+                            text = Translator.getString(R.string.Swap_ErrorInsufficientBalance),
+                            type = CautionViewItem.Type.Error
+                        )
+                    )
+                } else if (fee > solBalance) {
+                    add(
+                        CautionViewItem(
+                            title = Translator.getString(R.string.EthereumTransaction_Error_InsufficientBalance_Title),
+                            text = Translator.getString(
+                                R.string.EthereumTransaction_Error_InsufficientBalanceForFee,
+                                solToken.coinCodeWithNetwork
+                            ),
+                            type = CautionViewItem.Type.Error
+                        )
+                    )
+                }
+            }
+        }
     }
 
     override fun maxSendableAmount(): BigDecimal? =
@@ -122,15 +176,21 @@ class SendTransactionServiceSolana(private val token: Token) : AbstractSendTrans
         get() = simpleDataSet && amountState.amount != null &&
                 (addressState.solanaAddress != null || addressState.addressError != null)
 
-    override fun createState() = SendTransactionServiceState(
-        uuid = uuid,
-        networkFee = getAmountData(CoinValue(solToken, fee)),
-        cautions = listOfNotNull(
-            amountState.amountCaution?.toCautionViewItem(),
-            addressState.addressError?.let { CautionViewItem.fromThrowable(it) },
-        ),
-        sendable = rawTransaction != null || (amountState.canBeSend && addressState.canBeSend),
-        loading = rawTransaction == null && !simpleTransferSettled,
-        fields = listOf(),
-    )
+    override fun createState(): SendTransactionServiceState {
+        val cautions = buildList {
+            amountState.amountCaution?.toCautionViewItem()?.let { add(it) }
+            addressState.addressError?.let { add(CautionViewItem.fromThrowable(it)) }
+            addAll(rawTransactionCautions())
+        }
+
+        return SendTransactionServiceState(
+            uuid = uuid,
+            networkFee = getAmountData(CoinValue(solToken, fee)),
+            cautions = cautions,
+            sendable = (rawTransaction != null || (amountState.canBeSend && addressState.canBeSend)) &&
+                cautions.none { it.type == CautionViewItem.Type.Error },
+            loading = rawTransaction == null && !simpleTransferSettled,
+            fields = listOf(),
+        )
+    }
 }

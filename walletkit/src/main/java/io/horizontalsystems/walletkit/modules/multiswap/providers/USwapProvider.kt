@@ -1,6 +1,5 @@
 package io.horizontalsystems.walletkit.modules.multiswap.providers
 
-import android.util.Base64
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonElement
@@ -48,6 +47,7 @@ import retrofit2.http.POST
 import retrofit2.http.Query
 import java.math.BigDecimal
 import java.math.BigInteger
+import java.util.Base64
 import java.util.Collections
 import java.util.UUID
 
@@ -741,6 +741,7 @@ class USwapProvider(
         addressRules: UnstoppableAPI.Response.AddressRules?,
     ): String {
         val fallbackAllowsUnified = provider != UProvider.ThorChain &&
+            provider != UProvider.ThorChainMemoless &&
             App.swapProviderInfoManager.deliversShieldedZcash(id, tokenIn)
         val effectiveRule = ZcashSellAddresses.effectiveDestinationRule(
             provider = provider,
@@ -774,6 +775,7 @@ class USwapProvider(
         // could potentially deliver shielded ZEC (THORChain always requires transparent/TEX).
         if (tokenOut.blockchainType == BlockchainType.Zcash &&
             provider != UProvider.ThorChain &&
+            provider != UProvider.ThorChainMemoless &&
             initialRules?.destination == null &&
             !App.swapProviderInfoManager.hasExecutionTypes
         ) {
@@ -782,6 +784,7 @@ class USwapProvider(
 
         val zcashFallbackAllowsUnified = tokenOut.blockchainType == BlockchainType.Zcash &&
             provider != UProvider.ThorChain &&
+            provider != UProvider.ThorChainMemoless &&
             App.swapProviderInfoManager.deliversShieldedZcash(id, tokenIn)
 
         suspend fun resolveAddresses(rules: UnstoppableAPI.Response.AddressRules?): Triple<String, String?, String> {
@@ -934,7 +937,7 @@ class USwapProvider(
 
         val execution = bestRoute.execution
         val sendTransactionData = if (execution != null) {
-            getSendTransactionData(tokenIn, amountIn, bestRoute)
+            getSendTransactionData(tokenIn, amountIn, bestRoute, sourceAddress)
         } else {
             // A transfer provider's deposit address exists only once the order does, so the
             // confirmation screen estimates the transfer against the server's stand-in account,
@@ -960,11 +963,10 @@ class USwapProvider(
             fromAsset = assetsMap[tokenIn] ?: deriveIdentifier(tokenIn) ?: throw IllegalStateException("No identifier for tokenIn"),
             toAsset = assetsMap[tokenOut] ?: deriveIdentifier(tokenOut) ?: throw IllegalStateException("No identifier for tokenOut"),
             depositAddress = execution?.resolvedDepositAddress(),
-            // XRP's identifier is a destination tag, not a memo — the XRP send service shows it
-            // under its own label, so showing it here again as a "deposit memo" would misname it.
-            depositMemo = execution
-                ?.takeIf { tokenIn.blockchainType != BlockchainType.Xrp }
-                ?.resolvedMemo(),
+            // On XRP transfer routes the identifier is a destination tag (rendered separately by
+            // SendTransactionServiceXrp); on XRP thorchain_deposit routes the swap memo rides in
+            // XRPL Memos and is shown here.
+            depositMemo = resolveDisplayDepositMemo(execution, tokenIn.blockchainType),
             approvalSpender = bestRoute.approvalSpenderOrExecution,
             providerContext = PreviewContext(
                 previewToken = bestRoute.previewToken ?: throw IllegalStateException("Preview carries no token"),
@@ -1034,7 +1036,7 @@ class USwapProvider(
             ?: run {
                 // Nothing to rebuild: only a preview that carried its own execution can be sent as
                 // previewed. A transfer preview was built against the stand-in and has nowhere to go.
-                if (context.route.execution == null) {
+                if (context.route.execution == null || provider == UProvider.ThorChainMemoless) {
                     throw SwapCommitFailedException(SwapCommitFailure.Failed, IllegalStateException("Commit returned no deposit"))
                 }
                 return SwapCommitment(
@@ -1062,12 +1064,30 @@ class USwapProvider(
                 throw IllegalStateException("Commit lowered the guaranteed amount")
             }
 
+            val isMemoless = provider == UProvider.ThorChainMemoless
+            if (isMemoless) {
+                if (execution.attachment != null) {
+                    throw IllegalStateException("THORCHAIN_MEMOLESS commit must not carry an attachment")
+                }
+                val chain = execution.chain?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalStateException("THORCHAIN_MEMOLESS commit missing execution.chain")
+                if (executionChainBlockchainType(chain) != context.tokenIn.blockchainType) {
+                    throw IllegalStateException("Commit execution chain $chain does not match ${context.tokenIn.blockchainType}")
+                }
+            }
+
             // Honor `execution.amount` / `commit.sellAmount` (critical for transfer providers that
             // encode an order reference into the deposit amount, such as THORCHAIN_MEMOLESS).
             val committedAmount = resolveCommittedTransferAmount(
                 previewedAmountIn = context.amountIn,
                 executionAmountRaw = execution.amount,
                 commitSellAmount = commit.sellAmount,
+                requireExecutionAmount = isMemoless,
+                maxDecimals = if (isMemoless) {
+                    if (context.tokenIn.blockchainType == BlockchainType.Zcash) 8 else context.tokenIn.decimals
+                } else {
+                    null
+                },
             )
 
             val route = context.route.merging(commit)
@@ -1078,9 +1098,7 @@ class USwapProvider(
                 sendTransactionData = getSendTransactionData(context.tokenIn, committedAmount, route),
                 providerSwapId = uuid,
                 depositAddress = execution.resolvedDepositAddress(),
-                depositMemo = execution
-                    .takeIf { context.tokenIn.blockchainType != BlockchainType.Xrp }
-                    ?.resolvedMemo(),
+                depositMemo = resolveDisplayDepositMemo(execution, context.tokenIn.blockchainType),
                 providerContext = null,
             )
             return SwapCommitment(quote, uuid, context.sessionId)
@@ -1138,6 +1156,7 @@ class USwapProvider(
         tokenIn: Token,
         amountIn: BigDecimal,
         bestRoute: UnstoppableAPI.Response.Route,
+        sourceAddress: String? = null,
     ): SendTransactionData {
         val blockchainType = tokenIn.blockchainType
         val execution = bestRoute.execution ?: throw IllegalStateException("No execution found")
@@ -1238,11 +1257,43 @@ class USwapProvider(
                     )
                 }
 
+                if (ThorChainDepositRoute.isVaultDeposit(execution)) {
+                    val resolvedSource = sourceAddress
+                        ?: SwapHelper.getSendingAddressForToken(tokenIn)
+                        ?: throw IllegalStateException("No Solana source address")
+                    val serverMessage = execution.primarySignable
+                        ?.takeIf { it.kind == "solana" }
+                        ?.message
+                        ?.takeIf { it.isNotBlank() }
+                    val txBytes = if (serverMessage != null) {
+                        Base64.getDecoder().decode(serverMessage.trim())
+                    } else {
+                        ThorChainSolanaDeposit.buildSolanaVaultDepositTransaction(
+                            sourceAddress = resolvedSource,
+                            execution = execution,
+                            tokenIn = tokenIn,
+                            amountIn = amountIn,
+                        )
+                    }
+                    ThorChainSolanaDeposit.validateSolanaVaultDeposit(
+                        rawTransaction = txBytes,
+                        sourceAddress = resolvedSource,
+                        execution = execution,
+                        tokenIn = tokenIn,
+                        amountIn = amountIn,
+                    )
+                    return SendTransactionData.Solana.WithRawTransaction(
+                        rawTransaction = txBytes,
+                        amount = amountIn,
+                    )
+                }
+
                 val message = execution.primarySignable?.takeIf { it.kind == "solana" }?.message
                     ?: throw IllegalStateException("No solana tx found")
 
                 return SendTransactionData.Solana.WithRawTransaction(
-                    Base64.decode(message, Base64.DEFAULT)
+                    rawTransaction = Base64.getDecoder().decode(message.trim()),
+                    amount = amountIn,
                 )
             }
 
@@ -1257,10 +1308,25 @@ class USwapProvider(
                     )
                 }
 
+                if (ThorChainDepositRoute.isVaultDeposit(execution)) {
+                    val resolvedSource = sourceAddress
+                        ?: SwapHelper.getSendingAddressForToken(tokenIn)
+                        ?: throw IllegalStateException("No TRON source address")
+                    ThorChainTronDeposit.validateTronVaultDeposit(
+                        execution = execution,
+                        tokenIn = tokenIn,
+                        amountIn = amountIn,
+                        sourceAddress = resolvedSource,
+                    )
+                }
+
                 val tx = execution.primarySignable?.takeIf { it.kind == "tron" }?.tx
                     ?: throw IllegalStateException("No tron tx found")
 
-                return SendTransactionData.Tron.WithCreateTransaction(tx.toString())
+                return SendTransactionData.Tron.WithCreateTransaction(
+                    rawTransaction = tx.toString(),
+                    tokenAmount = amountIn.takeIf { tokenIn.type is TokenType.Eip20 },
+                )
             }
 
             BlockchainType.Stellar -> {
@@ -1300,10 +1366,14 @@ class USwapProvider(
             }
 
             BlockchainType.Xrp -> {
-                // The XRP payment carries no memo, and a vault deposit without its memo is a
-                // deposit the vault cannot match: refused rather than sent.
                 if (ThorChainDepositRoute.isVaultDeposit(execution)) {
-                    throw IllegalStateException("XRP cannot carry a vault deposit memo")
+                    val deposit = ThorChainDepositRoute.xrpVaultDeposit(execution, tokenIn)
+                    return SendTransactionData.Xrp(
+                        address = deposit.inboundAddress,
+                        amount = amountIn,
+                        destinationTag = null,
+                        memo = deposit.memo,
+                    )
                 }
 
                 // The identifier travels in the Payment's DestinationTag field rather than a
@@ -1401,6 +1471,23 @@ class USwapProvider(
         private val gson = Gson()
 
         /**
+         * Resolves the user-facing `depositMemo` field for [SwapFinalQuote]. XRP `transfer` routes
+         * carry a destination tag rendered by `SendTransactionServiceXrp`, so `depositMemo` stays
+         * null there; XRP `thorchain_deposit` routes carry the THORChain swap memo in XRPL `Memos`
+         * and display it under `depositMemo`.
+         */
+        internal fun resolveDisplayDepositMemo(
+            execution: UnstoppableAPI.Response.Execution?,
+            blockchainType: BlockchainType,
+        ): String? {
+            if (execution == null) return null
+            if (blockchainType == BlockchainType.Xrp && !ThorChainDepositRoute.isVaultDeposit(execution)) {
+                return null
+            }
+            return execution.resolvedMemo()
+        }
+
+        /**
          * Groups eligible [USwapProvider]s sharing the same `(sellAsset, buyAsset, chainId)` so
          * [SwapQuoteService] sends one batched `POST /v3/rate` per distinct asset encoding
          * instead of N separate requests.
@@ -1471,7 +1558,7 @@ class USwapProvider(
             hasCustomRecipient: Boolean,
             destination: String,
             previewRoute: UnstoppableAPI.Response.Route,
-            fallbackAllowsUnified: Boolean = provider != UProvider.ThorChain,
+            fallbackAllowsUnified: Boolean = provider != UProvider.ThorChain && provider != UProvider.ThorChainMemoless,
             resolveOwnDestination: suspend (UnstoppableAPI.Response.AddressRules) -> String,
             repreview: suspend (String) -> UnstoppableAPI.Response.Route,
         ): Pair<UnstoppableAPI.Response.Route, String> {
@@ -1564,28 +1651,54 @@ class USwapProvider(
         /**
          * Resolves the exact deposit amount for a committed `transfer` execution:
          * prefers `execution.amount`, then `commit.sellAmount`, then [previewedAmountIn].
-         * Refuses non-positive amounts or any commit asking for MORE than [previewedAmountIn].
+         *
+         * When [requireExecutionAmount] is true (e.g. `THORCHAIN_MEMOLESS`, where the last 5
+         * `1e-8` digits encode the swap reference), `execution.amount` MUST be present and valid
+         * (no fallback to `commit.sellAmount` or [previewedAmountIn]). When [maxDecimals] is set,
+         * any value with genuine sub-unit dust (`stripTrailingZeros().scale() > maxDecimals`) is
+         * refused while harmless trailing zeros (e.g. `"5.000000000"`, `"4.999123450"`) are
+         * accepted and normalized to `scale() <= maxDecimals`. Always refuses non-positive amounts
+         * or any commit asking for MORE than [previewedAmountIn].
          */
         internal fun resolveCommittedTransferAmount(
             previewedAmountIn: BigDecimal,
             executionAmountRaw: String?,
             commitSellAmount: BigDecimal?,
+            requireExecutionAmount: Boolean = false,
+            maxDecimals: Int? = null,
         ): BigDecimal {
+            val trimmedExecutionAmount = executionAmountRaw?.trim()?.takeIf { it.isNotEmpty() }
+            if (requireExecutionAmount && trimmedExecutionAmount == null) {
+                throw IllegalStateException("Commit missing required execution.amount")
+            }
             val executionAmount = executionAmountRaw?.let {
-                it.trim().toBigDecimalOrNull()
+                trimmedExecutionAmount?.toBigDecimalOrNull()
                     ?: throw IllegalStateException("Commit returned invalid execution.amount: $it")
             }
             val resolved = executionAmount ?: commitSellAmount ?: previewedAmountIn
             if (resolved <= BigDecimal.ZERO) {
                 throw IllegalStateException("Commit returned non-positive deposit amount")
             }
-            if (resolved > previewedAmountIn) {
+            val normalized = if (maxDecimals != null) {
+                val stripped = resolved.stripTrailingZeros()
+                if (stripped.scale() > maxDecimals) {
+                    throw IllegalStateException("Commit deposit amount exceeds $maxDecimals decimals: ${resolved.toPlainString()}")
+                }
+                if (resolved.scale() > maxDecimals) {
+                    if (stripped.scale() < 0) stripped.setScale(0) else stripped
+                } else {
+                    resolved
+                }
+            } else {
+                resolved
+            }
+            if (normalized > previewedAmountIn) {
                 throw SwapCommitFailedException(
                     SwapCommitFailure.RateChanged,
                     IllegalStateException("Commit raised deposit amount above previewed amount"),
                 )
             }
-            return resolved
+            return normalized
         }
 
         /**
@@ -2154,18 +2267,48 @@ interface UnstoppableAPI {
             val approvalSpenderOrExecution: String?
                 get() = approvalSpender ?: execution?.approvalSpender
 
-            fun merging(commit: Commit): Route = copy(
-                expectedBuyAmount = commit.expectedBuyAmount ?: expectedBuyAmount,
-                minBuyAmount = commit.minBuyAmount ?: minBuyAmount,
-                execution = commit.execution ?: execution,
-                uuid = commit.uuid,
-                sellAmount = commit.sellAmount ?: sellAmount,
-                expectedSellAmount = commit.expectedSellAmount ?: expectedSellAmount,
-                meta = commit.meta ?: meta,
-                previewToken = null,
-                stubDepositAddress = null,
-                expiresAt = commit.expiresAt ?: expiresAt,
-            )
+            fun merging(commit: Commit): Route {
+                val mergedMeta = when {
+                    commit.meta == null -> meta
+                    meta == null -> commit.meta
+                    else -> {
+                        val previewTc = meta.thorchain
+                        val commitTc = commit.meta.thorchain
+                        val mergedThorchain = when {
+                            commitTc == null -> previewTc
+                            previewTc == null -> commitTc
+                            else -> commitTc.copy(
+                                slippageBps = commitTc.slippageBps ?: previewTc.slippageBps,
+                                totalBps = commitTc.totalBps ?: previewTc.totalBps,
+                                memoless = when {
+                                    commitTc.memoless == null -> previewTc.memoless
+                                    previewTc.memoless == null -> commitTc.memoless
+                                    else -> commitTc.memoless.copy(
+                                        requestedAmount = commitTc.memoless.requestedAmount ?: previewTc.memoless.requestedAmount,
+                                        quotedAmount = commitTc.memoless.quotedAmount ?: previewTc.memoless.quotedAmount,
+                                        maxReduction = commitTc.memoless.maxReduction ?: previewTc.memoless.maxReduction,
+                                        reference = commitTc.memoless.reference ?: previewTc.memoless.reference,
+                                        registrationHash = commitTc.memoless.registrationHash ?: previewTc.memoless.registrationHash,
+                                    )
+                                },
+                            )
+                        }
+                        commit.meta.copy(thorchain = mergedThorchain)
+                    }
+                }
+                return copy(
+                    expectedBuyAmount = commit.expectedBuyAmount ?: expectedBuyAmount,
+                    minBuyAmount = commit.minBuyAmount ?: minBuyAmount,
+                    execution = commit.execution ?: execution,
+                    uuid = commit.uuid,
+                    sellAmount = commit.sellAmount ?: sellAmount,
+                    expectedSellAmount = commit.expectedSellAmount ?: expectedSellAmount,
+                    meta = mergedMeta,
+                    previewToken = null,
+                    stubDepositAddress = null,
+                    expiresAt = commit.expiresAt ?: expiresAt,
+                )
+            }
 
             data class EstimatedTime(
                 val total: Long,
@@ -2210,6 +2353,9 @@ interface UnstoppableAPI {
                     val memoless: Memoless? = null,
                 ) {
                     data class Memoless(
+                        val requestedAmount: String? = null,
+                        val quotedAmount: String? = null,
+                        val maxReduction: String? = null,
                         val reference: String? = null,
                         val registrationHash: String? = null,
                     )
@@ -2292,7 +2438,7 @@ interface UnstoppableAPI {
                 }
 
             fun resolvedDepositAddress(): String? = when (method) {
-                "transfer" -> depositAddress
+                "transfer" -> depositAddress?.takeIf { it.isNotBlank() }
                 ThorChainDepositRoute.METHOD -> inboundAddress?.takeIf { it.isNotBlank() }
                 else -> null
             }
@@ -2507,8 +2653,10 @@ private val Token.needsServerBuiltTx: Boolean
     )
 
 // Whether a provider's route for [token] is a server-built tx we sign (so /v3/preview gets the
-// source address). Per chain by default; STELLAR_DEX is server-built on Stellar.
+// source address). Per chain by default; STELLAR_DEX is server-built on Stellar, while
+// THORCHAIN_MEMOLESS is always a plain transfer built locally.
 private fun UProvider.consumesServerBuiltTx(token: Token): Boolean = when (this) {
     UProvider.StellarDex -> true
+    UProvider.ThorChainMemoless -> false
     else -> token.needsServerBuiltTx
 }

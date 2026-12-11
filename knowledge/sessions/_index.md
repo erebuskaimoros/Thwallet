@@ -4,6 +4,7 @@
 
 | Session | Focus | Summary | Record |
 |---------|-------|---------|--------|
+| 2026-12-10 #2 | TRON/SOL/XRP & ZEC memoless sells | Closed TRON, SOL, and XRP `THORCHAIN` sell gaps and enabled ZEC-only `THORCHAIN_MEMOLESS` with exact zatoshi & protobuf/tx security validation on Android and iOS. | [Session 2](2026-12-10/session-2.md) |
 | 2026-12-10 #1 | THORChain v3 aggregator & upstream mining | Migrated Android & iOS to `api.thorchain.org/v3` (incl. active THORChain swaps), imported local v3 key, and mined high-value 0.54.0 fixes across apps and 6 forked kits. | [Session 1](2026-12-10/session-1.md) |
 | 2026-11-14 #1 | November upstream synchronization | Merged 557 upstream commits on `upstream-sync`, keeping the native THORChain provider and adopting upstream XRP. | [Session 1](2026-11-14/session-1.md) |
 | 2026-08-15 #1 | Six-chain EVM expansion | Added and verified six EVM mainnets across wallet, signing, fee, and provider paths. | [Session 1](2026-08-15/session-1.md) |

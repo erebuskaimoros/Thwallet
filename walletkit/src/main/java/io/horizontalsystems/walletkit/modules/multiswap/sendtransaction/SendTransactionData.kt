@@ -34,20 +34,30 @@ sealed class SendTransactionData {
         /** TRC20 approve/revoke: rebuilt into a TriggerSmartContract by the Tron send service. Null amount = unlimited, zero = revoke. */
         data class Trc20Approve(val spenderAddress: String, val amount: BigDecimal?) : Tron()
         /** Raw server-built transaction JSON (TronGrid createtransaction shape), parsed by the Tron send service. */
-        data class WithCreateTransaction(val rawTransaction: String) : Tron()
+        data class WithCreateTransaction(
+            val rawTransaction: String,
+            val tokenAmount: BigDecimal? = null,
+        ) : Tron()
         data class Simple(val address: String, val amount: BigDecimal) : Tron()
     }
 
     sealed class Solana : SendTransactionData() {
-        data class WithRawTransaction(val rawTransaction: ByteArray) : Solana() {
+        data class WithRawTransaction(
+            val rawTransaction: ByteArray,
+            val amount: BigDecimal? = null,
+        ) : Solana() {
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is WithRawTransaction) return false
 
-                return rawTransaction.contentEquals(other.rawTransaction)
+                return rawTransaction.contentEquals(other.rawTransaction) && amount == other.amount
             }
 
-            override fun hashCode() = rawTransaction.contentHashCode()
+            override fun hashCode(): Int {
+                var result = rawTransaction.contentHashCode()
+                result = 31 * result + (amount?.hashCode() ?: 0)
+                return result
+            }
         }
         data class Simple(val address: String, val amount: BigDecimal) : Solana()
     }
@@ -104,14 +114,15 @@ sealed class SendTransactionData {
     }
 
     /**
-     * An XRP Payment. The counterparty's crediting identifier rides in [destinationTag] — a
-     * separate 32-bit unsigned field of the transaction — not in a memo, which is why this
-     * shape carries a tag and no memo string.
+     * An XRP Payment. On `transfer` routes the counterparty's crediting identifier rides in
+     * [destinationTag] (a 32-bit unsigned field of the transaction); on `thorchain_deposit`
+     * vault deposits the THORChain swap memo rides in XRPL `Memos` via [memo].
      */
     data class Xrp(
         val address: String,
         val amount: BigDecimal,
         val destinationTag: Long?,
+        val memo: String? = null,
     ) : SendTransactionData()
 
     /**

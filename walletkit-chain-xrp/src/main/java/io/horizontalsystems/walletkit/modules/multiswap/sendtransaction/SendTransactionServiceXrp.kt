@@ -117,7 +117,7 @@ class SendTransactionServiceXrp(
         val data = sendData ?: throw IllegalStateException("Send data not set")
 
         val txHash = withContext(Dispatchers.IO) {
-            adapter.send(data.amount, data.address, data.destinationTag, null)
+            adapter.send(data.amount, data.address, data.destinationTag, data.memo)
         }
 
         return SendTransactionResult.Xrp(txHash)

@@ -21,6 +21,14 @@ internal data class ZcashSellAddresses(val refund: String, val source: String?) 
             shieldedOnlyAddress: suspend () -> String,
             addressRules: UnstoppableAPI.Response.AddressRules? = null,
         ): ZcashSellAddresses {
+            // THORChain Memoless is a transfer provider that refunds ZEC to transparent/TEX only
+            // and never needs `sourceAddress` on `/v3/preview` (Zodl spends from the shielded
+            // pool, and live `/v3/preview` succeeds with transparent `refundAddress` and no
+            // `sourceAddress` even when `/v3/rate` includes `addressRules.source`).
+            if (provider == UProvider.ThorChainMemoless) {
+                return ZcashSellAddresses(refund = transparentAddress(), source = null)
+            }
+
             if (addressRules != null && (addressRules.refund != null || addressRules.source != null)) {
                 var cachedTransparent: String? = null
                 var cachedShielded: String? = null
@@ -60,9 +68,10 @@ internal data class ZcashSellAddresses(val refund: String, val source: String?) 
         /**
          * Resolves the effective ZEC destination rule for [provider] when a route may omit
          * `addressRules.destination`:
-         * - [UProvider.ThorChain] NEVER delivers shielded/unified ZEC: even if [serverRule] is
-         *   omitted (or claims `unified`), enforce transparent (`t1`/`t3`) / TEX (`tex1`), while
-         *   still honoring stricter non-unified server constraints (e.g. `tex = false`).
+         * - [UProvider.ThorChain] and [UProvider.ThorChainMemoless] NEVER deliver shielded/unified
+         *   ZEC: even if [serverRule] is omitted (or claims `unified`), enforce transparent
+         *   (`t1`/`t3`) / TEX (`tex1`), while still honoring stricter non-unified server
+         *   constraints (e.g. `tex = false`).
          * - For other providers, [serverRule] takes precedence when present; when absent and
          *   [fallbackAllowsUnified] is `false`, enforce transparent/TEX (`t1`/`t3`/`tex1`).
          */
@@ -71,7 +80,7 @@ internal data class ZcashSellAddresses(val refund: String, val source: String?) 
             serverRule: UnstoppableAPI.Response.AddressRule?,
             fallbackAllowsUnified: Boolean,
         ): UnstoppableAPI.Response.AddressRule? {
-            if (provider == UProvider.ThorChain) {
+            if (provider == UProvider.ThorChain || provider == UProvider.ThorChainMemoless) {
                 return if (serverRule != null && !serverRule.allowsUnified) {
                     serverRule
                 } else {

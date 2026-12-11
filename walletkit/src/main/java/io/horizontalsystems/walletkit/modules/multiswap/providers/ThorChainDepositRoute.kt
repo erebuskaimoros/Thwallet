@@ -189,4 +189,54 @@ object ThorChainDepositRoute {
 
         return ShieldedMemoDeposit(inboundAddress, memoShieldedAddress, memo)
     }
+
+    /**
+     * Maximum serialized XRPL `Memos` field size accepted by rippled and `XrpKit` (1024 bytes).
+     * `XrpKit` wraps a single text memo with `MemoType = "Memo"` (6 bytes) and
+     * `MemoFormat = "text/plain"` (12 bytes) inside `Memos` / `Memo` delimiters (4 bytes) plus
+     * `MemoData` header (1 byte) and variable-length prefix (1 byte for <=192B, 2 bytes for
+     * 193..12480B), leaving up to 999 UTF-8 bytes for `MemoData`.
+     */
+    const val XRP_MAX_MEMOS_SERIALIZED_BYTES = 1024
+
+    /** Serialized byte size of the `Memos` array `XrpKit` builds for a UTF-8 memo of [memoUtf8Bytes]. */
+    fun xrpSerializedMemosBytes(memoUtf8Bytes: Int): Int {
+        val vlLength = when {
+            memoUtf8Bytes <= 192 -> 1
+            memoUtf8Bytes <= 12480 -> 2
+            else -> 3
+        }
+        // 1 (Memos hdr) + 1 (Memo hdr) + 6 (MemoType) + 12 (MemoFormat) + 1 (MemoData hdr)
+        // + vlLength + memoUtf8Bytes + 1 (Memo end) + 1 (Memos end)
+        return 23 + vlLength + memoUtf8Bytes
+    }
+
+    /** An XRP native vault deposit carrying the THORChain swap memo in XRPL `Memos`. */
+    data class XrpVaultDeposit(val inboundAddress: String, val memo: String)
+
+    /**
+     * Validates an XRP `thorchain_deposit` route before building a local `XrpKit.sendXrp`
+     * payment with `Memos`. Only native XRP is accepted; issued XRPL tokens, blank vaults,
+     * blank memos, and memos exceeding XRPL's 1024-byte `Memos` limit are refused.
+     */
+    fun xrpVaultDeposit(execution: Execution, tokenIn: Token): XrpVaultDeposit {
+        if (execution.method != METHOD) {
+            throw IllegalStateException("Not a vault deposit")
+        }
+        if (tokenIn.blockchainType != BlockchainType.Xrp || tokenIn.type != TokenType.Native) {
+            throw IllegalStateException("Only native XRP is supported for THORChain vault deposits")
+        }
+        val inboundAddress = execution.resolvedDepositAddress()
+            ?: throw IllegalStateException("No XRP vault deposit address")
+        if (inboundAddress != inboundAddress.trim() || !inboundAddress.startsWith("r")) {
+            throw IllegalStateException("XRP vault deposit requires a classic r-address without embedded destination tag")
+        }
+        val memo = execution.memo?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("No THORChain deposit memo")
+        val memoBytes = memo.toByteArray(Charsets.UTF_8)
+        if (xrpSerializedMemosBytes(memoBytes.size) > XRP_MAX_MEMOS_SERIALIZED_BYTES) {
+            throw IllegalStateException("XRP THORChain deposit memo exceeds XRPL 1024-byte Memos limit")
+        }
+        return XrpVaultDeposit(inboundAddress = inboundAddress, memo = memo)
+    }
 }

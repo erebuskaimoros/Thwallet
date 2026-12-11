@@ -113,6 +113,22 @@ enum class UProvider(
         supportsSimpleUtxoTransactions = false,
         acceptsUnifiedZcashRefund = false,
     ),
+    // THORChain Memoless (`u_THORCHAIN_MEMOLESS`): transfer-execution THORChain swap where
+    // the last 5 1e-8 digits of the committed deposit amount encode the swap reference.
+    // Scoped in [MultiSwapProviderRegistry] to native ZEC sells only (where transparent
+    // OP_RETURN is unavailable); pays and refunds ZEC to transparent/TEX addresses only.
+    ThorChainMemoless(
+        id = "THORCHAIN_MEMOLESS",
+        title = "THORChain Memoless",
+        type = SwapProviderType.DEX,
+        aml = false,
+        amlPrecheck = false,
+        requireTerms = false,
+        isEvm = false,
+        isSingleTransactionSwap = false,
+        supportsSimpleUtxoTransactions = true,
+        acceptsUnifiedZcashRefund = false,
+    ),
     Maya(
         id = "MAYACHAIN",
         title = "Maya Protocol",

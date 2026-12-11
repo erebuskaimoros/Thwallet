@@ -111,41 +111,44 @@ class TronKitManager(
     ): TronKitWrapper {
         val seed = accountType.seed
         val signer = Signer.getInstance(seed, network)
+        val rpcSource = tronRpcSource()
 
         val kit = TronKit.getInstance(
             application = App.instance,
             seed = seed,
             network = network,
-            rpcSource = tronRpcSource(),
+            rpcSource = rpcSource,
             transactionSource = tronTransactionSource(),
             walletId = account.id
         )
 
-        return TronKitWrapper(kit, signer)
+        return TronKitWrapper(kit, signer, rpcSource)
     }
 
     private fun createKitInstance(
         accountType: AccountType.TronAddress,
         account: Account
     ): TronKitWrapper {
+        val rpcSource = tronRpcSource()
         val kit = TronKit.getInstance(
             application = App.instance,
             address = Address.fromBase58(accountType.address),
             network = network,
-            rpcSource = tronRpcSource(),
+            rpcSource = rpcSource,
             transactionSource = tronTransactionSource(),
             walletId = account.id
         )
 
-        return TronKitWrapper(kit, null)
+        return TronKitWrapper(kit, null, rpcSource)
     }
 
     private fun createWatchKitInstance(base58Address: String, account: Account): TronKitWrapper {
+        val rpcSource = tronRpcSource()
         val kit = TronKit.getInstance(
             application = App.instance,
             address = Address.fromBase58(base58Address),
             network = network,
-            rpcSource = tronRpcSource(),
+            rpcSource = rpcSource,
             transactionSource = tronTransactionSource(),
             walletId = account.id,
             // externally-resolved watch addresses are gasless CREATE2 wallets:
@@ -153,7 +156,7 @@ class TronKitManager(
             gaslessAccount = true
         )
 
-        return TronKitWrapper(kit, null)
+        return TronKitWrapper(kit, null, rpcSource)
     }
 
     private fun createKitInstance(
@@ -162,17 +165,18 @@ class TronKitManager(
     ): TronKitWrapper {
         val signer = Signer(accountType.key)
         val address = Signer.address(accountType.key, network)
+        val rpcSource = tronRpcSource()
 
         val kit = TronKit.getInstance(
             application = App.instance,
             address = address,
             network = network,
-            rpcSource = tronRpcSource(),
+            rpcSource = rpcSource,
             transactionSource = tronTransactionSource(),
             walletId = account.id
         )
 
-        return TronKitWrapper(kit, signer)
+        return TronKitWrapper(kit, signer, rpcSource)
     }
 
     @Synchronized
@@ -224,4 +228,8 @@ class TronKitManager(
     }
 }
 
-class TronKitWrapper(val tronKit: TronKit, val signer: Signer?)
+class TronKitWrapper(
+    val tronKit: TronKit,
+    val signer: Signer?,
+    val rpcSource: RpcSource? = null,
+)

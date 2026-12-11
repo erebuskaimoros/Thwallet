@@ -535,36 +535,6 @@ class ZcashAdapter(
         return send(proposal).firstOrNull()
     }
 
-    private fun createPaymentUri(outputs: List<TransferOutput>): String {
-        val queryParams = mutableListOf<String>()
-
-        outputs.forEachIndexed { index, output ->
-            if (index == 0) {
-                queryParams.add("address=${output.address}")
-                queryParams.add("amount=${output.amount.toPlainString()}")
-                if (output.memo.isNotEmpty()) {
-                    queryParams.add("memo=${encodeBase64Url(output.memo)}")
-                }
-            } else {
-                queryParams.add("address.$index=${output.address}")
-                queryParams.add("amount.$index=${output.amount.toPlainString()}")
-                if (output.memo.isNotEmpty()) {
-                    queryParams.add("memo.$index=${encodeBase64Url(output.memo)}")
-                }
-            }
-        }
-
-        return "zcash:?${queryParams.joinToString("&")}"
-    }
-
-    private fun encodeBase64Url(string: String): String {
-        val encoded = Base64.getEncoder().encodeToString(string.toByteArray(Charsets.UTF_8))
-        return encoded
-            .replace("+", "-")
-            .replace("/", "_")
-            .replace("=", "")
-    }
-
     data class TransferOutput(
         val amount: BigDecimal,
         val address: String,
@@ -855,7 +825,68 @@ class ZcashAdapter(
     }
 
     companion object {
+        const val ZEC_DECIMALS = 8
         val minimalShieldThreshold = BigDecimal("0.0004") // minimal transparent balance to shielding
+
+        /**
+         * Converts a ZEC [BigDecimal] to an exact [Zatoshi] without floating-point arithmetic or
+         * sub-zatoshi truncation. Accepts harmless trailing zeros (e.g. `"5.000000000"`,
+         * `"4.999123450"`), and rejects negative values, values with genuine sub-zatoshi precision
+         * (`stripTrailingZeros().scale() > 8`), and values outside Zcash's `[0, 21_000_000 ZEC]`
+         * supply range.
+         */
+        internal fun exactZatoshi(amount: BigDecimal): Zatoshi {
+            require(amount >= BigDecimal.ZERO) { "ZEC amount must be non-negative: ${amount.toPlainString()}" }
+            val stripped = amount.stripTrailingZeros()
+            require(stripped.scale() <= ZEC_DECIMALS) {
+                "ZEC amount exceeds $ZEC_DECIMALS decimal places: ${amount.toPlainString()}"
+            }
+            val raw = try {
+                stripped.movePointRight(ZEC_DECIMALS).longValueExact()
+            } catch (e: ArithmeticException) {
+                throw IllegalArgumentException("ZEC amount is not an exact zatoshi value: ${amount.toPlainString()}", e)
+            }
+            return Zatoshi(raw)
+        }
+
+        /**
+         * Encodes [outputs] into a ZIP-321 payment URI, validating every output amount for exact
+         * `1e-8` zatoshi precision and stripping harmless trailing zeros before serialization so
+         * the emitted URI always has `<= 8` fractional digits in plain decimal form (never
+         * scientific notation) and zero floating-point drift or sub-zatoshi truncation (critical
+         * for `THORCHAIN_MEMOLESS` swaps where the last 5 `1e-8` digits carry the swap reference).
+         */
+        internal fun createPaymentUri(outputs: List<TransferOutput>): String {
+            val queryParams = mutableListOf<String>()
+
+            outputs.forEachIndexed { index, output ->
+                exactZatoshi(output.amount)
+                val formattedAmount = output.amount.stripTrailingZeros().toPlainString()
+                if (index == 0) {
+                    queryParams.add("address=${output.address}")
+                    queryParams.add("amount=$formattedAmount")
+                    if (output.memo.isNotEmpty()) {
+                        queryParams.add("memo=${encodeBase64Url(output.memo)}")
+                    }
+                } else {
+                    queryParams.add("address.$index=${output.address}")
+                    queryParams.add("amount.$index=$formattedAmount")
+                    if (output.memo.isNotEmpty()) {
+                        queryParams.add("memo.$index=${encodeBase64Url(output.memo)}")
+                    }
+                }
+            }
+
+            return "zcash:?${queryParams.joinToString("&")}"
+        }
+
+        private fun encodeBase64Url(string: String): String {
+            val encoded = Base64.getEncoder().encodeToString(string.toByteArray(Charsets.UTF_8))
+            return encoded
+                .replace("+", "-")
+                .replace("/", "_")
+                .replace("=", "")
+        }
 
         private const val ACCOUNT_WAIT_TIMEOUT_MS = 120_000L
 
