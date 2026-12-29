@@ -1,8 +1,11 @@
 package io.horizontalsystems.walletkit.chain.thorchain
 
+import androidx.compose.runtime.Composable
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.chain.SendChainSettings
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
+import io.horizontalsystems.walletkit.modules.nav3.HSNavigation
+import io.horizontalsystems.walletkit.modules.thorchainbond.ThorchainBondsBalanceCell
 import java.math.BigDecimal
 import io.horizontalsystems.walletkit.core.IAdapter
 import io.horizontalsystems.walletkit.core.ITransactionsAdapter
@@ -176,5 +179,10 @@ class ThorchainChainPlugin : ChainPlugin {
     override fun addressValidator(token: Token): EnterAddressValidator = ThorchainAddressValidator(token)
 
     override fun classifyNodeError(error: Throwable): NodeError? = classifyThorchainNodeError(error)
+
+    @Composable
+    override fun TokenBalanceExtraCells(wallet: Wallet, navigation: HSNavigation) {
+        ThorchainBondsBalanceCell(wallet, navigation)
+    }
 
 }
