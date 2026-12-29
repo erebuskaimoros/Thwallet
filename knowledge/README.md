@@ -47,6 +47,40 @@ and Maya behavior now lives in `walletkit-chain-thorchain`, backed by
 `horizontalsystems/thorchain-kit-android`. The Android `app` module is primarily
 the product composition root.
 
+## THORChain RUNE bond management & RUNEBond
+
+Both Android (`walletkit-chain-thorchain/modules/thorchainbond/`) and iOS
+(`WalletCore/Modules/ThorChainBond/`) ship full native THORChain RUNE bonding
+and RUNEBond marketplace support, accessible directly from the native RUNE token
+balance screen (`ThorchainBondsBalanceCell` / `ThorChainWalletTokenView`):
+
+- **Native THORChain bond actions (`MsgDeposit`, `THOR.RUNE`):** Bond
+  (`BOND:<node>`), Unbond (`UNBOND:<node>:<amount>`, 0 RUNE deposit), Add /
+  Approve Provider (`BOND:<node>:<provider>[:<feeBps>]`, 0.01 RUNE), Change
+  Operator Fee (`BOND:<node>::<feeBps>`, 0.01 RUNE), Remove Provider
+  (`UNBOND:<node>:0:<provider>`, 0 RUNE), Leave / Retire (`LEAVE:<node>`, 0
+  RUNE), and Toggle Maintenance (`MAINT:<node>`, 0 RUNE).
+- **iOS kit prerequisite:** `ThorChainKit.Swift` (`origin/upstream-sync`
+  `f121351`) was updated to allow zero-amount `MsgDeposit` while keeping
+  `amount > 0` strictly required for all bank `MsgSend` transactions and
+  keeping `MsgDeposit` rejected on Cosmos Hub.
+- **RUNEBond marketplace (`MsgSend` to pinned `thor1xazgmh7sv0p393t9ntj6q9p52ahycc8jjlaap9`):**
+  Request Whitelist Slot (`TB:WHT:<node>:<provider>:<intendedBond>`, 0.1 RUNE,
+  strictly 5 segments — zero wallet affiliate fee), List / Update Node
+  (`TB:V2:LIST:<node>:<minBond>:<targetBond>:<feeBps>`, 0.1 RUNE), Delist Node
+  (`TB:DELIST:<node>`, 0.1 RUNE), and Finder Fee Vault Top-Up
+  (`TB:FFV:<operator>`, >= 0.1 RUNE).
+- **Zero-key on-chain RUNEBond indexer:** Reconstructs active listings,
+  pending/approved/bonded whitelist requests, and vault top-ups directly from
+  Midgard `/v2/actions` joined with live `/thorchain/nodes`, verifying operator
+  address ownership on every `TB:V2:LIST`/`TB:LIST`/`TB:DELIST` memo so
+  third-party spoofing is ignored. Supports optional RUNEBond Integrators API
+  enrichment when configured.
+- **Safety invariants:** Fail-closed `PAUSEBOND` mimir gating, `Ready` /
+  `Active` / `signer_membership` lock checks, 1 RUNE + fee reserve on max-bond,
+  watch-only signing guards, full on-chain memo/fee confirmation preview before
+  signing, and hardcoded `RUNEBOND_LISTING_ADDRESS` re-verified at broadcast.
+
 ## Six-chain EVM expansion
 
 Thwallet's local EVM catalog adds Cronos (25), Blast (81457), Mantle (5000),
