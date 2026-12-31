@@ -1328,9 +1328,207 @@ class ThorChainAggregatorV3ClientTest {
         assertEquals(5_000L, USwapApiClient.parseRetryAfterMs("5", 1_000L))
     }
 
+    @Test
+    fun `selectBestRoute ranks unsorted exact-input, guaranteedOnly, and exact-output routes`() {
+        val low = sampleRoute("ONEINCH", expectedBuyAmount = "2400").copy(minBuyAmount = BigDecimal("2390"))
+        val highFloating = sampleRoute("UNISWAP", expectedBuyAmount = "2550").copy(minBuyAmount = null)
+        val midGuaranteed = sampleRoute("THORCHAIN", expectedBuyAmount = "2500").copy(minBuyAmount = BigDecimal("2480"))
+
+        // Standard exact-input: unsorted server response -> highest expectedBuyAmount
+        assertEquals(
+            "UNISWAP",
+            USwapProvider.selectBestRoute(listOf(low, highFloating, midGuaranteed))?.providerId,
+        )
+
+        // guaranteedOnly: drops floating routes (minBuyAmount == null), picks highest minBuyAmount
+        assertEquals(
+            "THORCHAIN",
+            USwapProvider.selectBestRoute(listOf(low, highFloating, midGuaranteed), guaranteedOnly = true)?.providerId,
+        )
+
+        // exactOutput: picks lowest positive expectedSellAmount
+        val pricey = sampleRoute("UNISWAP", expectedBuyAmount = "100").copy(
+            sellAmount = BigDecimal("1.05"),
+            expectedSellAmount = BigDecimal("1.04"),
+        )
+        val cheaper = sampleRoute("NEAR", expectedBuyAmount = "100").copy(
+            sellAmount = BigDecimal("1.06"),
+            expectedSellAmount = BigDecimal("1.01"),
+        )
+        assertEquals(
+            "NEAR",
+            USwapProvider.selectBestRoute(listOf(pricey, cheaper), exactOutput = true)?.providerId,
+        )
+    }
+
+    @Test
+    fun `USwapTokensAllRepository caches per scope and chain with ETag 304 and matches strictly by address`() = runBlocking {
+        val calls = mutableListOf<Triple<String?, String?, String?>>()
+        var currentTimeMs = 1_000L
+
+        val ethTokens = listOf(
+            UnstoppableAPI.Response.UnifiedToken(
+                identifier = "ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48",
+                address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                chain = "ETH",
+                chainId = "1",
+                decimals = 6,
+                name = "USDC",
+                ticker = "USDC",
+                providers = listOf("THORCHAIN", "ONEINCH", "LIFI"),
+                source = "catalog",
+            ),
+            UnstoppableAPI.Response.UnifiedToken(
+                identifier = "ETH.0XB788144DF611029C60B859DF47E79B7726C4DEBA",
+                address = "0xb788144df611029c60b859df47e79b7726c4deba",
+                chain = "ETH",
+                chainId = "1",
+                decimals = 18,
+                name = "Vultisig",
+                ticker = "VULT",
+                providers = listOf("ONEINCH", "UNISWAP", "LIFI"),
+                source = "coingecko",
+            ),
+        )
+        val solTokens = listOf(
+            UnstoppableAPI.Response.UnifiedToken(
+                identifier = "SOL.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                address = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                chain = "SOL",
+                chainId = "solana",
+                decimals = 6,
+                name = "USD Coin",
+                ticker = "USDC",
+                providers = listOf("JUPITER", "LIFI"),
+                source = "lifi",
+            ),
+        )
+
+        val fakeApi = object : FakeApi() {
+            override suspend fun tokensAll(
+                scope: String?,
+                chain: String?,
+                ifNoneMatch: String?,
+            ): retrofit2.Response<List<UnstoppableAPI.Response.UnifiedToken>> {
+                calls.add(Triple(scope, chain, ifNoneMatch))
+                if (chain.equals("ETH", ignoreCase = true) && scope == "all") {
+                    if (ifNoneMatch == "\"etag-eth-all\"") {
+                        return notModifiedResponse("\"etag-eth-all\"")
+                    }
+                    return okResponse(ethTokens, "\"etag-eth-all\"")
+                }
+                if (chain.equals("SOL", ignoreCase = true) && scope == "all") {
+                    return okResponse(solTokens, "\"etag-sol-all\"")
+                }
+                return okResponse(emptyList(), "\"etag-default\"")
+            }
+        }
+
+        val repo = USwapTokensAllRepository(api = fakeApi, nowMs = { currentTimeMs })
+
+        // 1. First fetch returns 200 and stores ETag + tokens
+        val loadedEth = repo.loadTokens(scope = USwapTokenScope.All, chain = "eth")
+        assertEquals(2, loadedEth.size)
+        assertEquals("\"etag-eth-all\"", repo.cachedEtag(USwapTokenScope.All, "ETH"))
+        assertEquals(USwapUnifiedTokenSource.Coingecko, USwapUnifiedTokenSource.fromRaw(loadedEth[1].source))
+
+        // 2. Subsequent call within TTL uses cache without network call
+        val cachedHit = repo.loadTokens(scope = USwapTokenScope.All, chain = "ETH")
+        assertEquals(2, cachedHit.size)
+        assertEquals(1, calls.size)
+
+        // 3. Expired cache sends If-None-Match and honors 304 Not Modified cleanly
+        currentTimeMs += USwapTokensAllRepository.DEFAULT_CACHE_TTL_MS + 1_000L
+        val refreshed = repo.loadTokens(scope = USwapTokenScope.All, chain = "ETH")
+        assertEquals(2, refreshed.size)
+        assertEquals(Triple("all", "ETH", "\"etag-eth-all\""), calls[1])
+
+        // 4. Separate (scope, chain) key maintains independent ETag & payload
+        val loadedSol = repo.loadTokens(scope = USwapTokenScope.All, chain = "SOL")
+        assertEquals(1, loadedSol.size)
+        assertEquals("\"etag-sol-all\"", repo.cachedEtag(USwapTokenScope.All, "SOL"))
+        assertEquals(USwapUnifiedTokenSource.Lifi, USwapUnifiedTokenSource.fromRaw(loadedSol[0].source))
+
+        // 5. Rejects comma-separated multi-chain parameter up front
+        assertThrows(IllegalArgumentException::class.java) {
+            USwapTokensAllRepository.normalizeChainFilter("ETH,BSC")
+        }
+
+        // 6. Matches strictly by address: case-insensitive EVM, case-sensitive Solana Base58
+        val matchedEvm = USwapTokensAllRepository.findByAddress(
+            loadedEth,
+            BlockchainType.Ethereum,
+            "0xB788144DF611029C60B859DF47E79B7726C4DEBA",
+        )
+        assertEquals("ETH.0XB788144DF611029C60B859DF47E79B7726C4DEBA", matchedEvm?.identifier)
+
+        val matchedSolExact = USwapTokensAllRepository.findByAddress(
+            loadedSol,
+            BlockchainType.Solana,
+            "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        )
+        assertNotNull(matchedSolExact)
+        val wrongCaseSol = USwapTokensAllRepository.findByAddress(
+            loadedSol,
+            BlockchainType.Solana,
+            "epjfwdd5aufqssqem2qn1xzybapc8g4weggkzwytdt1v",
+        )
+        assertNull(wrongCaseSol)
+
+        // 7. THORChain native match selects THOR.RUNE (not address-less THOR.TCY)
+        val thorTokens = listOf(
+            UnstoppableAPI.Response.UnifiedToken(
+                identifier = "THOR.TCY",
+                address = null,
+                chain = "THOR",
+                chainId = "thorchain-1",
+                ticker = "TCY",
+                providers = listOf("THORCHAIN"),
+                source = "catalog",
+            ),
+            UnstoppableAPI.Response.UnifiedToken(
+                identifier = "THOR.RUNE",
+                address = null,
+                chain = "THOR",
+                chainId = "thorchain-1",
+                ticker = "RUNE",
+                providers = listOf("THORCHAIN"),
+                source = "catalog",
+            ),
+        )
+        assertEquals("THOR.RUNE", USwapTokensAllRepository.findNative(thorTokens, BlockchainType.Thorchain)?.identifier)
+    }
+
+    private fun <T> okResponse(body: T, etag: String): retrofit2.Response<T> {
+        val raw = okhttp3.Response.Builder()
+            .code(200)
+            .message("OK")
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .request(okhttp3.Request.Builder().url("https://api.thorchain.org/v3/tokens/all").build())
+            .headers(Headers.headersOf("ETag", etag))
+            .build()
+        return retrofit2.Response.success(body, raw)
+    }
+
+    private fun <T> notModifiedResponse(etag: String): retrofit2.Response<T> {
+        val raw = okhttp3.Response.Builder()
+            .code(304)
+            .message("Not Modified")
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .request(okhttp3.Request.Builder().url("https://api.thorchain.org/v3/tokens/all").build())
+            .headers(Headers.headersOf("ETag", etag))
+            .build()
+        return retrofit2.Response.error("".toResponseBody("application/json".toMediaType()), raw)
+    }
+
     private open class FakeApi : UnstoppableAPI {
         override suspend fun providers(): List<UnstoppableAPI.Response.Provider> = emptyList()
         override suspend fun tokens(provider: String): UnstoppableAPI.Response.Tokens = UnstoppableAPI.Response.Tokens(emptyList())
+        override suspend fun tokensAll(
+            scope: String?,
+            chain: String?,
+            ifNoneMatch: String?,
+        ): retrofit2.Response<List<UnstoppableAPI.Response.UnifiedToken>> = retrofit2.Response.success(emptyList())
         override suspend fun rate(request: UnstoppableAPI.Request.Rate, sessionId: String?): UnstoppableAPI.Response.Rate =
             UnstoppableAPI.Response.Rate(emptyList())
         override suspend fun preview(request: UnstoppableAPI.Request.Preview, sessionId: String?): UnstoppableAPI.Response.Route =

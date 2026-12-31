@@ -522,7 +522,7 @@ class USwapProvider(
             chainId = key.chainId,
         )
         val response = executeRate(unstoppableAPI, request, sessionId)
-        return response.routes?.maxByOrNull { it.expectedBuyAmountOrZero }
+        return selectBestRoute(response.routes.orEmpty())
             ?: throw NoSuchElementException("No routes")
     }
 
@@ -1646,6 +1646,48 @@ class USwapProvider(
         }
 
         /**
+         * Ranks and picks the best route from `/v3/rate` per THORChain Swap API v3 rules:
+         * - Standard exact-input: `/v3/rate` does NOT sort routes — pick highest `expectedBuyAmount`.
+         * - `guaranteedOnly`: require a positive `minBuyAmount` floor and pick highest `minBuyAmount`
+         *   (breaking ties by `expectedBuyAmount`).
+         * - `exactOutput`: pick lowest positive `expectedSellAmount` (falling back to positive `sellAmount`).
+         */
+        fun selectBestRoute(
+            routes: List<UnstoppableAPI.Response.Route>,
+            exactOutput: Boolean = false,
+            guaranteedOnly: Boolean = false,
+        ): UnstoppableAPI.Response.Route? {
+            if (routes.isEmpty()) return null
+            val candidates = if (guaranteedOnly) {
+                routes.filter { (it.minBuyAmount ?: BigDecimal.ZERO) > BigDecimal.ZERO }
+            } else {
+                routes
+            }
+            if (candidates.isEmpty()) return null
+            if (exactOutput) {
+                return candidates
+                    .mapNotNull { route ->
+                        val cost = route.expectedSellAmount?.takeIf { it > BigDecimal.ZERO }
+                            ?: route.sellAmount?.takeIf { it > BigDecimal.ZERO }
+                            ?: return@mapNotNull null
+                        route to cost
+                    }
+                    .minWithOrNull(
+                        compareBy<Pair<UnstoppableAPI.Response.Route, BigDecimal>> { it.second }
+                            .thenBy(nullsLast()) { (route, _) -> route.sellAmount?.takeIf { it > BigDecimal.ZERO } }
+                    )
+                    ?.first
+            }
+            if (guaranteedOnly) {
+                return candidates.maxWithOrNull(
+                    compareBy<UnstoppableAPI.Response.Route> { it.minBuyAmount ?: BigDecimal.ZERO }
+                        .thenBy { it.expectedBuyAmountOrZero }
+                )
+            }
+            return candidates.maxByOrNull { it.expectedBuyAmountOrZero }
+        }
+
+        /**
          * Sends ONE batched `POST /v3/rate` for [providers] sharing [batchKey] and concurrently
          * builds the winning route per provider into [SwapProviderQuote]s carrying [sessionId].
          * Per-provider failures (e.g. an allowance RPC error on one provider) are isolated so
@@ -1681,9 +1723,9 @@ class USwapProvider(
 
             return coroutineScope {
                 providers.mapNotNull { provider ->
-                    val bestRoute = routesByProvider[provider.serverProviderId.uppercase()]
-                        ?.maxByOrNull { it.expectedBuyAmountOrZero }
-                        ?: return@mapNotNull null
+                    val bestRoute = selectBestRoute(
+                        routesByProvider[provider.serverProviderId.uppercase()].orEmpty()
+                    ) ?: return@mapNotNull null
                     async {
                         try {
                             val swapQuote = quoteBuilder(provider, bestRoute)
@@ -2026,6 +2068,15 @@ interface UnstoppableAPI {
         @Query("provider") provider: String,
     ): Response.Tokens
 
+    // /v3/tokens/all — unified token catalog (default) or full swappable token list (?scope=all),
+    // optionally filtered to a single chain (?chain=ETH or ?chain=1). Supports ETag / If-None-Match (304).
+    @GET("tokens/all")
+    suspend fun tokensAll(
+        @Query("scope") scope: String? = null,
+        @Query("chain") chain: String? = null,
+        @Header("If-None-Match") ifNoneMatch: String? = null,
+    ): retrofit2.Response<List<Response.UnifiedToken>>
+
     // /v3/rate — read-only, prices the swap across the requested providers (60 req/min IP limit).
     // Returns { routes, providerErrors } on 200, or 404 { providerErrors } when 0 routes match.
     @POST("rate")
@@ -2235,6 +2286,22 @@ interface UnstoppableAPI {
             // Asset code for chains whose assets are identified by code + issuer (Stellar:
             // `address` carries the issuer, `ticker` the code).
             val ticker: String? = null,
+        )
+
+        // Entry returned by GET /v3/tokens/all (with optional `source` when `?scope=all`).
+        data class UnifiedToken(
+            val identifier: String,
+            val address: String? = null,
+            val chain: String,
+            val chainId: String,
+            val coingeckoId: String? = null,
+            val decimals: Int? = null,
+            val logoURI: String? = null,
+            val name: String? = null,
+            val shortCode: String? = null,
+            val ticker: String? = null,
+            val providers: List<String> = emptyList(),
+            val source: String? = null,
         )
 
         // /v3/rate response (200 with routes, or 404 with providerErrors).
