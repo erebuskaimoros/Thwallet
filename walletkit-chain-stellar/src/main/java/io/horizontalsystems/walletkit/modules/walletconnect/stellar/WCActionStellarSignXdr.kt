@@ -11,6 +11,8 @@ import io.horizontalsystems.walletkit.modules.walletconnect.request.AbstractWCAc
 import io.horizontalsystems.walletkit.modules.walletconnect.request.WCActionState
 import io.horizontalsystems.walletkit.ui.compose.TranslatableString
 import io.horizontalsystems.stellarkit.StellarKit
+import io.horizontalsystems.walletkit.core.adapters.MpcStellarSigner
+import io.horizontalsystems.walletkit.entities.AccountType
 import kotlinx.coroutines.CoroutineScope
 
 class WCActionStellarSignXdr(
@@ -18,6 +20,7 @@ class WCActionStellarSignXdr(
     private val peerName: String,
     private val stellarKit: StellarKit,
     private val walletAddress: String?,
+    private val vault: AccountType.MpcVault? = null,
 ) : AbstractWCAction() {
 
     private val gson = GsonBuilder().create()
@@ -33,7 +36,9 @@ class WCActionStellarSignXdr(
     }
 
     override suspend fun performAction(): String {
-        return gson.toJson(mapOf("signedXDR" to stellarKit.signTransaction(params.xdr)))
+        val signed = if (vault == null) stellarKit.signTransaction(params.xdr)
+        else stellarKit.signTransaction(params.xdr, MpcStellarSigner(vault, stellarKit, params.xdr))
+        return gson.toJson(mapOf("signedXDR" to signed))
     }
 
     override fun start(coroutineScope: CoroutineScope) = Unit

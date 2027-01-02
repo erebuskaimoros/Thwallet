@@ -34,6 +34,7 @@ import io.horizontalsystems.walletkit.core.storage.ZcashEndpointStorage
 import io.horizontalsystems.walletkit.entities.Account
 import io.horizontalsystems.walletkit.entities.AccountOrigin
 import io.horizontalsystems.walletkit.entities.AccountType
+import io.horizontalsystems.walletkit.entities.restoredBackupFlag
 import io.horizontalsystems.walletkit.entities.BtcRestoreMode
 import io.horizontalsystems.walletkit.entities.EnabledWallet
 import io.horizontalsystems.walletkit.entities.LaunchPage
@@ -162,7 +163,10 @@ class BackupProvider(
         accountName: String,
         backup: BackupLocalModule.WalletBackup
     ) {
-        val account = accountFactory.account(accountName, type, AccountOrigin.Restored, backup.manualBackup, true)
+        val account = accountFactory.account(
+            accountName, type, AccountOrigin.Restored,
+            type.restoredBackupFlag(backup.manualBackup), type.restoredBackupFlag(true)
+        )
         accountManager.save(account)
 
         val enabledWalletBackups = backup.enabledWallets ?: listOf()
@@ -434,7 +438,10 @@ class BackupProvider(
             val account = if (type.isWatchAccountType) {
                 accountFactory.watchAccount(name, type)
             } else {
-                accountFactory.account(name, type, AccountOrigin.Restored, backup.manualBackup, backup.fileBackup)
+                accountFactory.account(
+                    name, type, AccountOrigin.Restored,
+                    type.restoredBackupFlag(backup.manualBackup), type.restoredBackupFlag(backup.fileBackup)
+                )
             }
 
             walletBackupItems.add(

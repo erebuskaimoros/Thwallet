@@ -1,0 +1,3 @@
+-keep class uniffi.thwallet_mpc_uniffi.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep interface com.sun.jna.** { *; }

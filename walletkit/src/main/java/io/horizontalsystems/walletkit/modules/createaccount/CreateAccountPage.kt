@@ -1,5 +1,7 @@
 package io.horizontalsystems.walletkit.modules.createaccount
 
+import io.horizontalsystems.walletkit.modules.mpc.MpcVaultPage
+import io.horizontalsystems.walletkit.modules.mpc.VaultAction
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.painter.Painter
@@ -69,6 +71,15 @@ fun CreateAccountScreen(navigation: HSNavigation, input: ManageAccountsModule.In
                     } else {
                         navigation.slideFromRight(CreateAccountPasskeyPage(input))
                     }
+                }
+                WalletType(
+                    icon = painterResource(R.drawable.ic_wallet_switch_24),
+                    title = stringResource(R.string.MpcVault_Title).hs,
+                    subtitle = stringResource(R.string.MpcVault_CreateDescription).hs,
+                    borderTop = true
+                ) {
+                    navigation.slideFromRight(MpcVaultPage(VaultAction.Create,
+                        input = input ?: ManageAccountsModule.Input(CreateAccountPage::class, true)))
                 }
             }
 

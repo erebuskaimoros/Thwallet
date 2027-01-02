@@ -20,6 +20,7 @@ rootProject.name = "Unstoppable"
 
 include(":app")
 include(":walletkit")
+include(":walletkit-mpc")
 include(":walletkit-chain-zano")
 include(":walletkit-chain-monero")
 include(":walletkit-chain-zcash")

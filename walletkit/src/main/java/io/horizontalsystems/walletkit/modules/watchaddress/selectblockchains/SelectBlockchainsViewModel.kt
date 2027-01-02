@@ -43,6 +43,7 @@ class SelectBlockchainsViewModel(
             is AccountType.MayachainAddress,
             is AccountType.CosmosAddress,
             is AccountType.Mnemonic,
+            is AccountType.MpcVault,
             is AccountType.MoneroMnemonic,
             is AccountType.EvmPrivateKey,
             is AccountType.TronPrivateKey,

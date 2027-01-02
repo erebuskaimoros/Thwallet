@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import io.horizontalsystems.walletkit.R
+import io.horizontalsystems.walletkit.core.IAdapter
 import io.horizontalsystems.walletkit.core.IAdapterManager
 import io.horizontalsystems.walletkit.core.adapters.zcash.ISendZcashAdapter
 import io.horizontalsystems.walletkit.core.adapters.zcash.ZcashAdapter.ZcashError
@@ -27,10 +28,10 @@ class ZcashAddressValidator(
     // shielded/unified recipients would be rejected at order creation
     private val transparentOnly: Boolean = false,
 ) : EnterAddressValidator {
-    private val sendAdapter by lazy { adapterManager.getAdapterForToken<ISendZcashAdapter>(token) }
+    private val activeAdapter by lazy { adapterManager.getAdapterForToken<IAdapter>(token) }
 
     override suspend fun validate(address: Address) {
-        val adapter = sendAdapter
+        val adapter = activeAdapter as? ISendZcashAdapter
         if (adapter == null) {
             // no enabled ZEC wallet (external swap recipient) — validate with the rust
             // backend directly instead of the wallet's synchronizer
@@ -53,7 +54,7 @@ class ZcashAddressValidator(
             }
         }
 
-        if (transparentOnly && !ZcashStaticAddressValidator.isTransparent(address.hex)) {
+        if ((transparentOnly || activeAdapter is MpcTransparentZcashAdapter) && !ZcashStaticAddressValidator.isTransparent(address.hex)) {
             throw AddressValidationError.InvalidAddress(
                 Translator.getString(R.string.Swap_RecipientAddress_TransparentZcashRequired)
             )

@@ -1,6 +1,8 @@
 package io.horizontalsystems.walletkit.core.adapters
 
 import io.horizontalsystems.bitcoincore.AbstractKit
+import io.horizontalsystems.bitcoincore.models.SendParameters
+import io.horizontalsystems.walletkit.entities.AccountType
 import io.horizontalsystems.bitcoincore.BitcoinCore
 import io.horizontalsystems.bitcoincore.core.IPluginData
 import io.horizontalsystems.bitcoincore.extensions.toReversedHex
@@ -276,7 +278,7 @@ abstract class BitcoinBaseAdapter(
         }
     }
 
-    override fun send(
+    override suspend fun send(
         amount: BigDecimal,
         address: String,
         memo: String?,
@@ -290,7 +292,22 @@ abstract class BitcoinBaseAdapter(
     ): BitcoinTransactionRecord? {
         val sortingType = getTransactionSortingType(transactionSorting)
 
-        val fullTransaction = kit.send(
+        val vault = wallet.account.type as? AccountType.MpcVault
+        val fullTransaction = if (vault != null) {
+            val unsigned = kit.buildUnsignedTransaction(SendParameters(
+                address = address,
+                value = amount.movePointRight(decimal).longValueExact(),
+                feeRate = feeRate,
+                memo = memo,
+                sortType = sortingType,
+                unspentOutputs = unspentOutputs,
+                pluginData = pluginData.orEmpty(),
+                rbfEnabled = rbfEnabled,
+                changeToFirstInput = changeToFirstInput,
+                filters = utxoFilters
+            ))
+            kit.finalizeAndSend(unsigned, vault.signUtxo(blockchainType, unsigned))
+        } else kit.send(
             address = address,
             memo = memo,
             value = amount.movePointRight(decimal).toLong(),

@@ -7,7 +7,6 @@ import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.IAccountManager
 import io.horizontalsystems.walletkit.core.IAdapterManager
 import io.horizontalsystems.walletkit.core.AdapterState
-import io.horizontalsystems.walletkit.core.IBalanceAdapter
 import io.horizontalsystems.walletkit.core.chain.SpendPurpose
 import io.horizontalsystems.walletkit.core.ViewModelUiState
 import io.horizontalsystems.walletkit.core.collectSafely
@@ -219,7 +218,7 @@ class SwapViewModel(
     }
 
     private fun applyTokens(tokenIn: Token?, tokenOut: Token?) {
-        tokenIn?.let {
+        tokenIn?.takeUnless { externalRecipientRequired(it) }?.let {
             quoteService.setTokenIn(it)
             if (tokenOut == null) {
                 defaultTokenService.setTokenIn(it)
@@ -254,7 +253,7 @@ class SwapViewModel(
         // recipient address entered before confirmation.
         val accountType = accountManager.activeAccount?.type ?: return Pair(resolvedIn, resolvedOut)
         val tokenIn = resolvedIn?.takeIf { it.supportedBy(accountType) }
-            ?: walletManager.activeWallets.firstOrNull()?.token
+            ?: walletManager.activeWallets.firstOrNull { it.token.supportedBy(accountType) }?.token
         val tokenOut = resolvedOut?.takeIf { it != tokenIn }
         return Pair(tokenIn, tokenOut)
     }
@@ -315,7 +314,7 @@ class SwapViewModel(
     private fun tokenInWalletState(tokenIn: Token?): TokenInWalletState {
         if (tokenIn == null) return TokenInWalletState.Ready
 
-        val adapter = adapterManager.getAdapterForToken<IBalanceAdapter>(tokenIn)
+        val adapter = adapterManager.balanceAdapterForToken(tokenIn)
         if (adapter == null) {
             // The adapter is created asynchronously after the wallet is saved
             if (walletManager.activeWallets.any { it.token == tokenIn }) return TokenInWalletState.Syncing
@@ -381,7 +380,7 @@ class SwapViewModel(
     // spendable.
     private fun observeBalanceUpdates(tokenIn: Token?) {
         balanceJob?.cancel()
-        val adapter = tokenIn?.let { adapterManager.getAdapterForToken<IBalanceAdapter>(it) }
+        val adapter = tokenIn?.let { adapterManager.balanceAdapterForToken(it) }
         balanceJob = viewModelScope.launch {
             adapter?.let { merge(it.balanceUpdatedFlow, it.balanceStateUpdatedFlow) }?.collectSafely {
                 balanceService.refresh()
@@ -447,6 +446,7 @@ class SwapViewModel(
     }
 
     fun onSelectTokenIn(token: Token) {
+        if (externalRecipientRequired(token)) return
         tokensManuallySet = true
         quoteService.setTokenIn(token)
 
@@ -479,6 +479,7 @@ class SwapViewModel(
     suspend fun enableTokenIn() {
         val tokenIn = quoteState.tokenIn ?: return
         val account = accountManager.activeAccount ?: return
+        if (!tokenIn.supportedBy(account.type)) return
 
         // A chain's restore settings are chosen with its first wallet; the chain's other
         // tokens run on the same adapter, so they must not ask again or change them.
@@ -494,6 +495,7 @@ class SwapViewModel(
 
     private suspend fun saveWallet(token: Token, restoreSettings: RestoreSettings) {
         val account = accountManager.activeAccount ?: return
+        if (!token.supportedBy(account.type)) return
 
         withContext(Dispatchers.IO) {
             if (restoreSettings.isNotEmpty()) {

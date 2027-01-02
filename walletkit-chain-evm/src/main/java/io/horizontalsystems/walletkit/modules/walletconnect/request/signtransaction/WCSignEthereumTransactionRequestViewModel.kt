@@ -91,24 +91,26 @@ class WCSignEthereumTransactionRequestViewModel(
         return items
     }
 
-    // NonCancellable: the caller is a UI-scoped coroutine that dies with the composition (locking
-    // the app tears the sheet down mid-flight). The body has no suspension points today, but that
-    // atomicity is incidental — keep sign-and-respond explicitly uninterruptible once confirmed.
-    suspend fun sign() = withContext(Dispatchers.Default + NonCancellable) {
-        val signer = evmKit.signer ?: throw WCSessionManager.RequestDataError.NoSigner
-        val gasData = gasData ?: throw WCSessionManager.RequestDataError.InvalidGasPrice
-        val nonce = nonce ?: throw WCSessionManager.RequestDataError.InvalidNonce
-
-        val signature = signer.signedTransaction(
-            address = transactionData.to,
-            value = transactionData.value,
-            transactionInput = transactionData.input,
-            gasPrice = gasData.gasPrice,
-            gasLimit = gasData.gasLimit,
-            nonce = nonce
-        )
-
-        WCDelegate.respondPendingRequest(requestId, topic, signature.toHexString())
+    suspend fun sign() {
+        val gas = gasData ?: throw WCSessionManager.RequestDataError.InvalidGasPrice
+        val txNonce = nonce ?: throw WCSessionManager.RequestDataError.InvalidNonce
+        if (evmKit.externalSigner != null) {
+            val signed = evmKit.sign(transactionData, gas.gasPrice, gas.gasLimit, txNonce)
+            withContext(NonCancellable) { WCDelegate.respondPendingRequest(requestId, topic, signed.hex) }
+            return
+        }
+        withContext(Dispatchers.Default + NonCancellable) {
+            val signer = evmKit.signer ?: throw WCSessionManager.RequestDataError.NoSigner
+            val signature = signer.signedTransaction(
+                address = transactionData.to,
+                value = transactionData.value,
+                transactionInput = transactionData.input,
+                gasPrice = gas.gasPrice,
+                gasLimit = gas.gasLimit,
+                nonce = txNonce
+            )
+            WCDelegate.respondPendingRequest(requestId, topic, signature.toHexString())
+        }
     }
 
     fun reject(topic: String, requestId: Long) {

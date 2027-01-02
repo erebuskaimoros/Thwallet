@@ -198,6 +198,7 @@ dependencies {
     api(libs.portmapper)
 
     // Project modules
+    api(project(":walletkit-mpc"))
     api(project(":components:icons"))
     api(project(":components:chartview"))
     api(project(":subscriptions-core"))

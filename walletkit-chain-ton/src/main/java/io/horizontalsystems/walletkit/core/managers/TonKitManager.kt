@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.walletkit.R
 import io.horizontalsystems.walletkit.core.AdapterState
 import io.horizontalsystems.walletkit.core.App
@@ -71,7 +72,7 @@ class TonKitManager(
                     createKitInstance(accountType, account)
                 }
 
-                is AccountType.TonAddress -> {
+                is AccountType.MpcVault, is AccountType.TonAddress -> {
                     createKitInstance(accountType, account)
                 }
 
@@ -94,7 +95,7 @@ class TonKitManager(
                 createKitInstance(accountType, account)
             }
 
-            is AccountType.TonAddress -> {
+            is AccountType.MpcVault, is AccountType.TonAddress -> {
                 createKitInstance(accountType, account)
             }
 
@@ -102,7 +103,7 @@ class TonKitManager(
         }
 
     private fun createKitInstance(
-        accountType: AccountType.Mnemonic,
+        accountType: AccountType,
         account: Account,
     ): TonKitWrapper {
         val kit = TonKit.getInstance(
@@ -113,22 +114,7 @@ class TonKitManager(
             App.appConfigProvider.tonApiKey,
         )
 
-        return TonKitWrapper(kit)
-    }
-
-    private fun createKitInstance(
-        accountType: AccountType.TonAddress,
-        account: Account,
-    ): TonKitWrapper {
-        val kit = TonKit.getInstance(
-            accountType.toTonWallet(),
-            Network.MainNet,
-            App.instance,
-            account.id,
-            App.appConfigProvider.tonApiKey,
-        )
-
-        return TonKitWrapper(kit)
+        return TonKitWrapper(kit, accountType as? AccountType.MpcVault)
     }
 
     @Synchronized
@@ -166,7 +152,10 @@ class TonKitManager(
     fun getAddress(type: AccountType) = type.toTonWallet().address.toUserFriendly(false)
 }
 
-class TonKitWrapper(val tonKit: TonKit)
+class TonKitWrapper(
+    val tonKit: TonKit,
+    internal val vault: AccountType.MpcVault? = null,
+)
 
 fun TonKit.statusInfo() = buildMap {
     put("Sync State", syncStateFlow.value.toAdapterState())
@@ -190,6 +179,7 @@ fun AccountType.toTonWalletFullAccess(): TonWallet.FullAccess {
 }
 
 fun AccountType.toTonWallet() = when (this) {
+    is AccountType.MpcVault -> TonWallet.PublicKey(vault().publicKey("TON"))
     is AccountType.Mnemonic -> {
         val hdWallet = HDWallet(seed, 607, HDWallet.Purpose.BIP44, Curve.Ed25519)
         val privateKey = hdWallet.privateKey(0)

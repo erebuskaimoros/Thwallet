@@ -39,7 +39,7 @@ interface ISendBitcoinAdapter {
     ): BitcoinFeeInfo?
 
     fun validate(address: String, pluginData: Map<Byte, IPluginData>?)
-    fun send(
+    suspend fun send(
         amount: BigDecimal,
         address: String,
         memo: String?,

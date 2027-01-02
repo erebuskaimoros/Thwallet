@@ -3,6 +3,7 @@ package io.horizontalsystems.walletkit.modules.walletconnect.stellar
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.managers.StellarKitManager
 import io.horizontalsystems.walletkit.entities.Account
+import io.horizontalsystems.walletkit.entities.AccountType
 import io.horizontalsystems.walletkit.modules.walletconnect.handler.IWCHandler
 import io.horizontalsystems.walletkit.modules.walletconnect.handler.MethodData
 import io.horizontalsystems.walletkit.modules.walletconnect.handler.UnsupportedMethodException
@@ -34,6 +35,7 @@ class WCHandlerStellar(private val stellarKitManager: StellarKitManager) : IWCHa
                 request.peerMetaData?.name ?: "",
                 stellarKit,
                 walletAddress,
+                account.type as? AccountType.MpcVault,
             )
 
             else -> throw UnsupportedMethodException(request.method)

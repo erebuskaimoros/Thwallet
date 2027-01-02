@@ -18,7 +18,13 @@ import io.horizontalsystems.walletkit.entities.AccountType
 import io.horizontalsystems.walletkit.entities.EnabledWallet
 import io.horizontalsystems.walletkit.entities.RestoreSettingRecord
 import io.horizontalsystems.walletkit.entities.Wallet
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -63,6 +69,48 @@ class SwapWalletEnablerTest {
             .restoreSettings("account", blockchainType.uid)
             .firstOrNull { it.key == RestoreSettingType.BirthdayHeight.name }
             ?.value
+    }
+
+    @Test
+    fun `rotation rebinds the same wallet even when only the epoch changed`() = runBlocking {
+        val type = AccountType.MpcVault("a".repeat(64), "03" + "ab".repeat(32), "cd".repeat(32), "ef".repeat(32), 2, 3)
+        val before = account(AccountOrigin.Created).copy(type = type)
+        val fixture = Fixture(before)
+        val manager = fixture.walletManager
+        manager.save(listOf(Wallet(sol, before)))
+        for (updated in listOf(before.copy(), before.copy(type = type.copy(threshold = 3, signerCount = 4)))) {
+            val emitted = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(2_000) { manager.activeWalletsUpdatedFlow.take(2).toList() }
+            }
+            manager.refreshVaultAdapters(updated)
+            val (removed, rebound) = emitted.await()
+            assertTrue(removed.isEmpty())
+            assertTrue(rebound.single().account === updated)
+            assertEquals(1, fixture.walletStorage.saved.size)
+        }
+    }
+
+    @Test
+    fun `vault ZEC stays inactive after swap selection or metadata restore`() {
+        val vault = account(AccountOrigin.Restored).copy(
+            type = AccountType.MpcVault("a".repeat(64), "03" + "ab".repeat(32), "cd".repeat(32), "ef".repeat(32), 2, 3)
+        )
+        val fixture = Fixture(vault)
+        val unsupported = Wallet(zcash, vault)
+        val supported = Wallet(sol, vault)
+
+        assertFalse(fixture.enabler.enableReceivingWallet(vault, zcash))
+        assertEquals(null, fixture.savedBirthdayHeight(BlockchainType.Zcash))
+        fixture.walletManager.save(listOf(unsupported, supported))
+        assertEquals(listOf(supported), fixture.walletManager.activeWallets)
+        assertEquals(listOf(supported), fixture.walletStorage.saved)
+
+        // Replay a stale enabled-wallet record from a backup. Keep the row but never
+        // emit this wallet to AdapterManager or the send and swap pickers.
+        fixture.walletStorage.saved.add(unsupported)
+        fixture.walletManager.saveEnabledWallets(emptyList())
+        assertEquals(listOf(supported), fixture.walletManager.activeWallets)
+        assertTrue(unsupported in fixture.walletStorage.saved)
     }
 
     @Test

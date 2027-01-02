@@ -1,6 +1,9 @@
 package io.horizontalsystems.walletkit.chain.zcash
 
 import android.content.Context
+import io.horizontalsystems.walletkit.entities.AccountType
+import io.horizontalsystems.walletkit.entities.vault
+import io.horizontalsystems.walletkit.modules.receive.ReceivePage
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.chain.SendChainSettings
 import io.horizontalsystems.walletkit.modules.multiswap.sendtransaction.SendTransactionData
@@ -73,9 +76,10 @@ class ZcashChainPlugin(
     // unified addresses. Transparent (including Tex) destinations have no memo field.
     // The memo field holds 512 bytes (ZIP 302), all of which a text memo may use.
     override suspend fun sendMemoSupport(token: Token, address: String?): SendMemoSupport? {
+        if (App.adapterManager.getAdapterForToken<IAdapter>(token) is MpcTransparentZcashAdapter) return null
         val support = SendMemoSupport(maxBytes = 512, visibility = MemoVisibility.Encrypted)
         address ?: return support
-        val adapter = App.adapterManager.getAdapterForToken<ISendZcashAdapter>(token) ?: return null
+        val adapter = App.adapterManager.getAdapterForToken<IAdapter>(token) as? ISendZcashAdapter ?: return null
         val addressType = try {
             adapter.validate(address)
         } catch (e: CancellationException) {
@@ -113,7 +117,7 @@ class ZcashChainPlugin(
     private val shieldedRefundAddressMutex = Mutex()
 
     override fun createAdapter(wallet: Wallet, restoreSettings: RestoreSettings): IAdapter =
-        ZcashAdapter(
+        (wallet.account.type as? AccountType.MpcVault)?.let { MpcTransparentZcashAdapter(it) } ?: ZcashAdapter(
             context(),
             wallet,
             restoreSettings,
@@ -192,7 +196,8 @@ class ZcashChainPlugin(
     }
 
     override suspend fun prepareRescan(wallet: Wallet) {
-        val adapter: ZcashAdapter? = App.adapterManager.getAdapterForWallet(wallet)
+        if (wallet.account.type is AccountType.MpcVault) return
+        val adapter = shieldedAdapter(wallet)
         withContext(Dispatchers.IO) {
             adapter?.stop()
             ZcashAdapter.clear(wallet.account.id)
@@ -230,7 +235,7 @@ class ZcashChainPlugin(
     override fun statusInfo(): Map<String, Any>? {
         val wallet = App.walletManager.activeWallets
             .firstOrNull { it.token.blockchainType == BlockchainType.Zcash } ?: return null
-        return App.adapterManager.getAdapterForWallet<ZcashAdapter>(wallet)?.statusInfo
+        return shieldedAdapter(wallet)?.statusInfo
     }
 
     override fun networkSettingsPage(): HSPage = ZcashNetworkPage
@@ -248,45 +253,53 @@ class ZcashChainPlugin(
     }
 
     override fun receivePage(wallet: Wallet, entryPoint: KClass<out HSPage>?): HSPage =
-        ZcashAddressTypeSelectPage(ZcashAddressTypeSelectPage.Input(wallet, entryPoint))
+        if (wallet.account.type is AccountType.MpcVault) {
+            ReceivePage(ReceivePage.Input(wallet, entryPoint, isTransparentAddress = true))
+        } else ZcashAddressTypeSelectPage(ZcashAddressTypeSelectPage.Input(wallet, entryPoint))
 
-    override fun shieldPage(wallet: Wallet, entryPoint: KClass<out HSPage>): HSPage =
-        ShieldZcashPage(ShieldZcashPage.Input(wallet, entryPoint))
+    override fun shieldPage(wallet: Wallet, entryPoint: KClass<out HSPage>): HSPage? =
+        if (wallet.account.type is AccountType.MpcVault) null else ShieldZcashPage(ShieldZcashPage.Input(wallet, entryPoint))
+
+    // AdapterManager's generic lookup is erased. Narrow only after reading the actual adapter.
+    private fun shieldedAdapter(token: Token) = App.adapterManager.getAdapterForToken<IAdapter>(token) as? ZcashAdapter
+    private fun shieldedAdapter(wallet: Wallet) = App.adapterManager.getAdapterForWallet<IAdapter>(wallet) as? ZcashAdapter
 
     override fun unshieldedBalanceThreshold(): BigDecimal = ZcashAdapter.minimalShieldThreshold
 
     override fun spendBalance(token: Token): BigDecimal? =
-        App.adapterManager.getAdapterForToken<ZcashAdapter>(token)?.shieldBalance?.balance
+        shieldedAdapter(token)?.shieldBalance?.balance
 
     override fun spendStep(
         token: Token,
         amount: BigDecimal,
         purpose: SpendPurpose,
     ): ISwapProviderAction? {
-        val adapter = App.adapterManager.getAdapterForToken<ZcashAdapter>(token) ?: return null
+        val adapter = shieldedAdapter(token) ?: return null
         val step = adapter.shieldBalance?.step(amount) ?: return null
         val wallet = App.walletManager.activeWallets.firstOrNull { it.token == token } ?: return null
         return ActionShield(wallet = wallet, purpose = purpose, step = step)
     }
 
     override fun migrationRequiredBalance(wallet: Wallet): BigDecimal? =
-        App.adapterManager.getAdapterForWallet<ZcashAdapter>(wallet)?.ironwoodMigrationRequiredBalance
+        shieldedAdapter(wallet)?.ironwoodMigrationRequiredBalance
 
     override fun migrationPage(wallet: Wallet, entryPoint: KClass<out HSPage>): HSPage =
         ZcashMigrationPage(ZcashMigrationPage.Input(wallet, entryPoint))
 
     override suspend fun swapDestinationAddress(account: Account): String =
-        cachedAddress(account.id, transparentAddressCache, transparentAddressMutex) {
+        (account.type as? AccountType.MpcVault)?.vault()?.address("ZEC")
+            ?: cachedAddress(account.id, transparentAddressCache, transparentAddressMutex) {
             ZcashAdapter.getTransparentAddress(account, endpointManager().currentEndpoint.toLightWalletEndpoint())
         }
 
     override suspend fun swapUnifiedReceiveAddress(token: Token): String {
-        App.adapterManager.getAdapterForToken<ZcashAdapter>(token)?.let {
+        shieldedAdapter(token)?.let {
             return it.receiveAddress
         }
 
         val account = App.accountManager.activeAccount ?: throw NoActiveAccount()
 
+        require(account.type !is AccountType.MpcVault) { "Vaults only support transparent Zcash" }
         return cachedAddress(account.id, unifiedAddressCache, unifiedAddressMutex) {
             ZcashAdapter.getUnifiedAddress(account, endpointManager().currentEndpoint.toLightWalletEndpoint())
         }
@@ -296,7 +309,7 @@ class ZcashChainPlugin(
     // to name, and the default unified address would carry a transparent receiver. Under a
     // concurrent miss the mutex lets the first stored address win, so one operation names one.
     override suspend fun swapShieldedRefundAddress(token: Token): String {
-        val adapter = App.adapterManager.getAdapterForToken<ZcashAdapter>(token)
+        val adapter = shieldedAdapter(token)
             ?: throw IllegalStateException("Zcash wallet is not available")
         val account = App.accountManager.activeAccount ?: throw NoActiveAccount()
 
@@ -306,7 +319,7 @@ class ZcashChainPlugin(
     }
 
     override fun sendTransactionService(token: Token): AbstractSendTransactionService {
-        val adapter = App.adapterManager.getAdapterForToken<ZcashAdapter>(token)
+        val adapter = shieldedAdapter(token)
             ?: throw IllegalStateException("ZcashAdapter is null")
         val accountId = App.accountManager.activeAccount?.id
         return SendTransactionServiceZcash(adapter) {

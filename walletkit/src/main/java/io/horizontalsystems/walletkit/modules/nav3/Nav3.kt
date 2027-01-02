@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.modules.nav3
 
+import io.horizontalsystems.walletkit.modules.mpc.ActiveSigningSheet
 import android.app.Activity
 import android.content.Intent
 import android.view.WindowManager
@@ -117,6 +118,8 @@ fun Nav3(entryPage: HSPage) {
                 }
             }
         )
+
+        ActiveSigningSheet(isLocked)
 
         AnimatedVisibility(
             visible = showUnlock,

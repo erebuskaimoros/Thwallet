@@ -19,10 +19,9 @@ import java.util.concurrent.TimeUnit
  * while preserving every field in `raw_data` — specifically `raw_data.data` (the hex-encoded
  * THORChain swap memo).
  *
- * `tron-kit-android`'s `RawData` DTO omits `data: String?`, so calling `TronKit.send(createdTx,
- * signer)` strips `raw_data.data` when serializing `SignedTransaction` while `Signer.sign` signs
- * `raw_data_hex` (which contains protobuf field 10 `data`), causing Java-Tron nodes to reject the
- * signature or lose the memo.
+ * TronKit now preserves the memo. Attach the signature to the original JSON so fields
+ * outside the kit's model also survive broadcast. Nodes reconstruct the signed transaction
+ * from `raw_data`, which must match the bytes in `raw_data_hex`.
  */
 object TronRawTransactionBroadcaster {
     private val gson = Gson()

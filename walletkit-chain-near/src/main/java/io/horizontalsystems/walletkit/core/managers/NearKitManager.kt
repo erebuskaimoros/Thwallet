@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.walletkit.entities.vault
 import android.util.Log
 import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.nearkit.NearKit
@@ -84,15 +85,16 @@ class NearKitManager(
     }
 
     private fun createKitInstance(nearWallet: NearWallet, account: Account): NearKitWrapper {
+        val urls = rpcSourceManager.rpcUrls()
         val kit = NearKit.getInstance(
             App.instance,
             nearWallet,
             Network.MainNet,
             account.id,
-            rpcUrls = rpcSourceManager.rpcUrls(),
+            rpcUrls = urls,
             fastNearApiKey = App.appConfigProvider.fastNearApiKey,
         )
-        return NearKitWrapper(kit)
+        return NearKitWrapper(kit, account.type as? AccountType.MpcVault, urls)
     }
 
     @Synchronized
@@ -165,7 +167,7 @@ class NearKitManager(
 
     private fun nearWallet(account: Account): NearWallet {
         val accountType = account.type
-        if (accountType !is AccountType.Mnemonic && accountType !is AccountType.NearAddress) {
+        if (accountType !is AccountType.Mnemonic && accountType !is AccountType.MpcVault && accountType !is AccountType.NearAddress) {
             throw UnsupportedAccountException()
         }
         val nearAccountId = restoreSettingsManager.settings(account, BlockchainType.Near).nearAccountId
@@ -177,7 +179,11 @@ class NearKitManager(
     }
 }
 
-class NearKitWrapper(val kit: NearKit) {
+class NearKitWrapper(
+    val kit: NearKit,
+    internal val vault: AccountType.MpcVault? = null,
+    internal val rpcUrls: List<java.net.URL> = emptyList(),
+) {
     /** Token contracts of the enabled NEP-141 wallets; their balances are read from the contracts every sync. */
     private val watchedTokens = mutableSetOf<String>()
 
@@ -203,6 +209,7 @@ fun NearKit.SyncState.toAdapterState(): AdapterState = when (this) {
  * when the user chose a named account it controls, else on the key's implicit account.
  */
 fun AccountType.toNearWallet(nearAccountId: String? = null): NearWallet = when (this) {
+    is AccountType.MpcVault -> NearWallet.WatchOnly(vault().address("NEAR"))
     is AccountType.Mnemonic -> NearWallet.Seed(seed, nearAccountId)
     is AccountType.NearAddress -> NearWallet.WatchOnly(address)
     else -> throw IllegalArgumentException("Account type ${this.javaClass.simpleName} can not be converted to NearWallet")

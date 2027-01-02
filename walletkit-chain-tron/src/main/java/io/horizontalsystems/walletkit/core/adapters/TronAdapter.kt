@@ -56,11 +56,10 @@ class TronAdapter(kitWrapper: TronKitWrapper) : BaseTronAdapter(kitWrapper, deci
     }
 
     override suspend fun send(amount: BigDecimal, to: Address, feeLimit: Long?): String {
-        if (signer == null) throw Exception()
         val amountBigInt = amount.movePointRight(decimal).toBigInteger()
         val contract = tronKit.transferContract(amountBigInt, to)
 
-        return tronKit.send(contract, signer, feeLimit)
+        return send(contract, feeLimit)
     }
 
     private fun convertToAdapterState(syncState: TronKit.SyncState): AdapterState =

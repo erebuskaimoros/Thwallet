@@ -6,10 +6,13 @@ import io.horizontalsystems.walletkit.core.managers.RestoreSettingType
 import io.horizontalsystems.walletkit.toHexString
 import io.horizontalsystems.walletkit.core.toPrivateKeyBytes
 import io.horizontalsystems.walletkit.entities.AccountType
+import io.horizontalsystems.walletkit.entities.decodeMpcVault
+import io.horizontalsystems.walletkit.entities.encodeBackup
 import io.horizontalsystems.hdwalletkit.Base58
 import java.math.BigInteger
 
 object BackupLocalModule {
+    private const val MPC_VAULT = "mpc_vault"
     private const val MNEMONIC = "mnemonic"
     private const val PRIVATE_KEY = "private_key"
     private const val TRON_PRIVATE_KEY = "tron_private_key"
@@ -79,6 +82,7 @@ object BackupLocalModule {
     )
 
     fun getAccountTypeString(accountType: AccountType): String = when (accountType) {
+        is AccountType.MpcVault -> MPC_VAULT
         is AccountType.Mnemonic -> MNEMONIC
         is AccountType.EvmPrivateKey -> PRIVATE_KEY
         is AccountType.TronPrivateKey -> TRON_PRIVATE_KEY
@@ -113,6 +117,7 @@ object BackupLocalModule {
                 AccountType.Mnemonic(words, passphrase)
             }
 
+            MPC_VAULT -> decodeMpcVault(data.decodeToString(throwOnInvalidSequence = true))
             PRIVATE_KEY -> AccountType.EvmPrivateKey(data.toUnsignedBigInteger())
             TRON_PRIVATE_KEY -> AccountType.TronPrivateKey(data.toUnsignedBigInteger())
             SECRET_KEY -> AccountType.StellarSecretKey(String(data, Charsets.UTF_8))
@@ -141,6 +146,7 @@ object BackupLocalModule {
     }
 
     fun getDataForEncryption(accountType: AccountType): ByteArray = when (accountType) {
+        is AccountType.MpcVault -> accountType.encodeBackup().encodeToByteArray()
         is AccountType.Mnemonic -> {
             val passphrasePart = if (accountType.passphrase.isNotBlank()) {
                 "@" + accountType.passphrase

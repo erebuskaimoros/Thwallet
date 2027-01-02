@@ -7,6 +7,7 @@ import io.horizontalsystems.walletkit.core.providers.Translator
 import io.horizontalsystems.walletkit.entities.AccountType
 import io.horizontalsystems.walletkit.entities.BitcoinCashCoinType
 import io.horizontalsystems.walletkit.entities.FeePriceScale
+import io.horizontalsystems.walletkit.entities.Wallet
 import io.horizontalsystems.walletkit.modules.settings.appearance.PriceChangeInterval
 import io.horizontalsystems.hdwalletkit.ExtendedKeyCoinType
 import io.horizontalsystems.hdwalletkit.HDWallet
@@ -465,6 +466,7 @@ val BlockchainType.isEvm: Boolean
     }
 
 fun BlockchainType.supports(accountType: AccountType): Boolean {
+    if (accountType is AccountType.MpcVault && isEvm) return true
     if (this in EvmNetworkCatalog.blockchainTypes) {
         return accountType is AccountType.Mnemonic ||
                 accountType is AccountType.EvmAddress ||
@@ -472,6 +474,16 @@ fun BlockchainType.supports(accountType: AccountType): Boolean {
     }
 
     return when (accountType) {
+        is AccountType.MpcVault -> when (this) {
+            BlockchainType.Bitcoin, BlockchainType.Litecoin, BlockchainType.BitcoinCash,
+            BlockchainType.ECash, BlockchainType.Dogecoin, BlockchainType.Dash,
+            BlockchainType.Thorchain, BlockchainType.Mayachain, BlockchainType.Cosmos,
+            BlockchainType.Solana, BlockchainType.Tron, BlockchainType.Xrp,
+            BlockchainType.Ton, BlockchainType.Near, BlockchainType.Stellar -> true
+            // A transparent Zcash address alone does not provide balance or signing support.
+            BlockchainType.Zcash, BlockchainType.Monero, BlockchainType.Zano -> false
+            else -> false
+        }
         is AccountType.Mnemonic -> {
             when (this) {
                 BlockchainType.ArbitrumOne,
@@ -647,6 +659,12 @@ val FullCoin.iconPlaceholder: Int
 
 fun Token.supports(accountType: AccountType): Boolean {
     return when (accountType) {
+        is AccountType.MpcVault -> when (blockchainType) {
+            BlockchainType.Bitcoin, BlockchainType.Litecoin ->
+                type == TokenType.Derived(TokenType.Derivation.Bip84)
+            BlockchainType.BitcoinCash -> type == TokenType.AddressTyped(TokenType.AddressType.Type145)
+            else -> blockchainType.supports(accountType) && tokenQuery.isSupported
+        }
         is AccountType.BitcoinAddress -> {
             tokenQuery.tokenType == accountType.tokenType
         }
@@ -683,6 +701,11 @@ fun Token.supports(accountType: AccountType): Boolean {
         else -> true
     }
 }
+
+// A restored vault can contain enabled-wallet records from another platform
+// with different signing capabilities. Keep those records out of active wallets.
+internal val Wallet.canActivate: Boolean
+    get() = account.type !is AccountType.MpcVault || token.supports(account.type)
 
 fun FullCoin.eligibleTokens(accountType: AccountType): List<Token> {
     return supportedTokens

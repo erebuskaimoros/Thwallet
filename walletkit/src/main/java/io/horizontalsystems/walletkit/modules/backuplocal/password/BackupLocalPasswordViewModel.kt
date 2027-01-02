@@ -3,6 +3,7 @@ package io.horizontalsystems.walletkit.modules.backuplocal.password
 import androidx.lifecycle.viewModelScope
 import io.horizontalsystems.walletkit.R
 import io.horizontalsystems.walletkit.core.IAccountManager
+import io.horizontalsystems.walletkit.entities.AccountType
 import io.horizontalsystems.walletkit.core.PasswordError
 import io.horizontalsystems.walletkit.core.ViewModelUiState
 import io.horizontalsystems.walletkit.core.managers.PassphraseValidator
@@ -124,7 +125,7 @@ class BackupLocalPasswordViewModel(
             when (type) {
                 is BackupType.SingleWalletBackup -> {
                     accountManager.account(type.accountId)?.let { account ->
-                        if (!account.isFileBackedUp) {
+                        if (!account.isFileBackedUp && account.type !is AccountType.MpcVault) {
                             accountManager.update(account.copy(isFileBackedUp = true))
                         }
 
@@ -178,7 +179,7 @@ class BackupLocalPasswordViewModel(
                     is BackupType.SingleWalletBackup -> {
                         val account = accountManager.account(type.accountId) ?: throw Exception("Account is NULL")
                         backupProvider.createWalletBackup(
-                            account = account.copy(isFileBackedUp = true),
+                            account = if (account.type is AccountType.MpcVault) account else account.copy(isFileBackedUp = true),
                             passphrase = passphrase
                         )
                     }

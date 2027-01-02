@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.walletkit.core.AdapterState
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.BackgroundManager
@@ -53,6 +54,7 @@ class StellarKitManager(
         if (this.stellarKitWrapper == null) {
             val accountType = account.type
             this.stellarKitWrapper = when (accountType) {
+                is AccountType.MpcVault,
                 is AccountType.Mnemonic,
                 is AccountType.StellarAddress,
                 is AccountType.StellarSecretKey -> {
@@ -75,7 +77,7 @@ class StellarKitManager(
     private fun createKitInstance(accountType: AccountType, account: Account): StellarKitWrapper {
         val kit = StellarKit.getInstance(accountType.toStellarWallet(), Network.MainNet, App.instance, account.id)
 
-        return StellarKitWrapper(kit)
+        return StellarKitWrapper(kit, accountType as? AccountType.MpcVault)
     }
 
     @Synchronized
@@ -115,7 +117,10 @@ class StellarKitManager(
     }
 }
 
-class StellarKitWrapper(val stellarKit: StellarKit)
+class StellarKitWrapper(
+    val stellarKit: StellarKit,
+    internal val vault: AccountType.MpcVault? = null,
+)
 
 fun StellarKit.statusInfo(): Map<String, Any> =
     buildMap {
@@ -133,6 +138,7 @@ fun SyncState.toAdapterState(): AdapterState = when (this) {
 }
 
 fun AccountType.toStellarWallet() = when (this) {
+    is AccountType.MpcVault -> StellarWallet.WatchOnly(vault().address("STELLAR"))
     is AccountType.Mnemonic -> StellarWallet.Seed(seed)
     is AccountType.StellarAddress -> StellarWallet.WatchOnly(address)
     is AccountType.StellarSecretKey -> StellarWallet.SecretKey(key)

@@ -1,5 +1,7 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.ethereumkit.core.TransactionSigner
+import io.horizontalsystems.ethereumkit.core.signer.IExternalEvmSigner
 import android.util.Log
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.ethereum.EvmNetworkCatalog
@@ -118,7 +120,9 @@ class EvmKitManager(
         val address: Address
         var signer: Signer? = null
 
+        val external = (accountType as? AccountType.MpcVault)?.let { MpcEvmSigner(it) }
         when (accountType) {
+            is AccountType.MpcVault -> address = requireNotNull(external).address
             is AccountType.Mnemonic -> {
                 val seed: ByteArray = accountType.seed
                 address = Signer.address(seed, chain)
@@ -204,7 +208,7 @@ class EvmKitManager(
 
         evmKit.start()
 
-        return EvmKitWrapper(evmKit, nftKit, blockchainType, signer, merkleTransactionAdapter)
+        return EvmKitWrapper(evmKit, nftKit, blockchainType, signer, merkleTransactionAdapter, external)
     }
 
     @Synchronized
@@ -261,7 +265,8 @@ class EvmKitWrapper(
     val nftKit: NftKit?,
     val blockchainType: BlockchainType,
     val signer: Signer?,
-    val merkleTransactionAdapter: MerkleTransactionAdapter?
+    val merkleTransactionAdapter: MerkleTransactionAdapter?,
+    val externalSigner: IExternalEvmSigner? = null
 ) {
 
     suspend fun send(
@@ -271,11 +276,13 @@ class EvmKitWrapper(
         nonce: Long?,
         mevProtectionEnabled: Boolean
     ): FullTransaction = withContext(Dispatchers.IO) {
-        if (signer == null) throw Exception()
+        check(signer != null || externalSigner != null)
         if (mevProtectionEnabled && merkleTransactionAdapter == null) throw Exception()
 
         val rawTransaction = evmKit.rawTransaction(transactionData, gasPrice, gasLimit, nonce)
-        val signature = signer.signature(rawTransaction)
+        val signature = externalSigner?.let {
+            TransactionSigner.signTransaction(rawTransaction, evmKit.chain.id, evmKit.receiveAddress, it)
+        } ?: checkNotNull(signer).signature(rawTransaction)
 
         if (mevProtectionEnabled && merkleTransactionAdapter != null) {
             merkleTransactionAdapter.send(rawTransaction, signature)
@@ -290,9 +297,11 @@ class EvmKitWrapper(
         gasLimit: Long,
         nonce: Long?,
     ): EvmKitManager.SignedTx = withContext(Dispatchers.IO) {
-        if (signer == null) throw IllegalStateException("Signer not available")
+        check(signer != null || externalSigner != null) { "Signer not available" }
         val rawTransaction = evmKit.rawTransaction(transactionData, gasPrice, gasLimit, nonce)
-        val signature = signer.signature(rawTransaction)
+        val signature = externalSigner?.let {
+            TransactionSigner.signTransaction(rawTransaction, evmKit.chain.id, evmKit.receiveAddress, it)
+        } ?: checkNotNull(signer).signature(rawTransaction)
         val encoded = TransactionBuilder.encode(rawTransaction, signature, evmKit.chain.id)
         EvmKitManager.SignedTx(hex = encoded.toHexString(), txHash = CryptoUtils.sha3(encoded).toHexString())
     }

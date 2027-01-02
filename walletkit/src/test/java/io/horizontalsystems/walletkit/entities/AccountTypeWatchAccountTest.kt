@@ -2,6 +2,8 @@ package io.horizontalsystems.walletkit.entities
 
 import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.marketkit.models.TokenType
+import io.horizontalsystems.walletkit.core.ethereum.EvmNetworkCatalog
+import io.horizontalsystems.walletkit.core.supports
 import io.horizontalsystems.walletkit.core.stats.statAccountType
 import io.horizontalsystems.walletkit.core.storage.AccountRecord
 import io.horizontalsystems.walletkit.core.storage.AccountsDao
@@ -10,6 +12,7 @@ import io.horizontalsystems.walletkit.modules.backuplocal.BackupLocalModule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.math.BigInteger
 
@@ -19,6 +22,46 @@ import java.math.BigInteger
  * watch-only loses features, and one wrongly reported as signing offers actions it cannot do.
  */
 class AccountTypeWatchAccountTest {
+
+    @Test
+    fun vaultIsSigningAccountWithCanonicalMetadataBackup() {
+        val type = AccountType.MpcVault("vault-01", "02" + "ab".repeat(32), "cd".repeat(32), "ef".repeat(32), 2, 3)
+        val account = Account("account", "Vault", type, AccountOrigin.Created, 0)
+        assertFalse(account.isWatchAccount)
+        assertTrue(type.canAddTokens && type.supportsWalletConnect)
+        assertEquals("Thwallet Vault (2-of-3)", type.description)
+        assertEquals("mpc_vault", BackupLocalModule.getAccountTypeString(type))
+        val golden = "vault-01|02abababababababababababababababababababababababababababababababab|cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd|efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef|2|3|0"
+        assertEquals(golden, BackupLocalModule.getDataForEncryption(type).decodeToString())
+        fun decode(text: String) = BackupLocalModule.getAccountTypeFromData("mpc_vault", text.encodeToByteArray())
+        assertEquals(type, decode(golden))
+        assertEquals(type.copy(isFastVault = true), decode(golden.dropLast(1) + "1"))
+        listOf(golden.replace("|02", "|04"), golden.replaceFirst("cd", "cz"), golden.replaceFirst("ef", ""),
+            golden.replace("|2|", "|1|"), golden.replace("|2|", "|4|"), golden + "1", golden + "|").forEach {
+            assertThrows(IllegalArgumentException::class.java) { decode(it) }
+        }
+        checkPersistence(type, "mpc_vault")
+    }
+
+    @Test
+    fun vaultSupportsAllEvmAndExplicitChainsOnly() {
+        val vault = AccountType.MpcVault("vault-01", "03" + "ab".repeat(32), "cd".repeat(32), "ef".repeat(32), 2, 2)
+        val supported = listOf(
+            BlockchainType.Ethereum, BlockchainType.BinanceSmartChain, BlockchainType.Polygon,
+            BlockchainType.Avalanche, BlockchainType.Optimism, BlockchainType.Base,
+            BlockchainType.ZkSync, BlockchainType.ArbitrumOne, BlockchainType.Fantom,
+            BlockchainType.Gnosis, BlockchainType.Arc, BlockchainType.RobinhoodChain,
+            BlockchainType.Bitcoin, BlockchainType.Litecoin, BlockchainType.BitcoinCash,
+            BlockchainType.ECash, BlockchainType.Dash, BlockchainType.Dogecoin,
+            BlockchainType.Thorchain, BlockchainType.Mayachain, BlockchainType.Cosmos,
+            BlockchainType.Solana, BlockchainType.Tron, BlockchainType.Ton,
+            BlockchainType.Stellar, BlockchainType.Near, BlockchainType.Xrp,
+        ) + EvmNetworkCatalog.blockchainTypes
+        supported.forEach { assertTrue(it.uid, it.supports(vault)) }
+        assertFalse(BlockchainType.Monero.supports(vault))
+        assertFalse(BlockchainType.Zano.supports(vault))
+        assertFalse("A receive-only vault cannot be a ZEC swap source", BlockchainType.Zcash.supports(vault))
+    }
 
     @Test
     fun addressOnlyTypesAreWatchAccounts() {
@@ -83,7 +126,10 @@ class AccountTypeWatchAccountTest {
         val encoded = BackupLocalModule.getDataForEncryption(accountType)
         assertEquals(accountType, BackupLocalModule.getAccountTypeFromData("cosmos_address", encoded))
 
-        // Room AccountsStorage persistence round-trip
+        checkPersistence(accountType, "cosmos_address")
+    }
+
+    private fun checkPersistence(accountType: AccountType, code: String) {
         val records = mutableListOf<AccountRecord>()
         val fakeDao = object : AccountsDao {
             override fun insert(accountRow: AccountRecord) {
@@ -105,8 +151,8 @@ class AccountTypeWatchAccountTest {
         }
         val storage = AccountsStorage { fakeDao }
         val account = Account(
-            id = "cosmos-watch-1",
-            name = "Cosmos Watch",
+            id = "account-1",
+            name = "Account",
             type = accountType,
             origin = AccountOrigin.Restored,
             level = 0,
@@ -115,7 +161,7 @@ class AccountTypeWatchAccountTest {
         storage.save(account)
 
         assertEquals(1, records.size)
-        assertEquals("cosmos_address", records.single().type)
+        assertEquals(code, records.single().type)
         val restored = storage.allAccounts(0)
         assertEquals(1, restored.size)
         assertEquals(accountType, restored.single().type)

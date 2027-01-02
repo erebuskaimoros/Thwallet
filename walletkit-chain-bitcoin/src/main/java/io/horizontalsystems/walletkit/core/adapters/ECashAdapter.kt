@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.adapters
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.bitcoincore.BitcoinCore
 import io.horizontalsystems.bitcoincore.models.BalanceInfo
 import io.horizontalsystems.bitcoincore.models.BlockInfo
@@ -83,6 +84,14 @@ class ECashAdapter(
         private fun createKit(wallet: Wallet, syncMode: BitcoinCore.SyncMode): ECashKit {
             val account = wallet.account
             when (val accountType = account.type) {
+                is AccountType.MpcVault -> return ECashKit.fromExternalPublicKey(
+                    context = App.instance,
+                    externalPublicKey = accountType.vault().publicKey("ECASH"),
+                    walletId = account.id,
+                    syncMode = syncMode,
+                    networkType = ECashKit.NetworkType.MainNet,
+                    confirmationsThreshold = confirmationsThreshold,
+                )
                 is AccountType.HdExtendedKey -> {
                     return ECashKit(
                         context = App.instance,
@@ -125,6 +134,7 @@ class ECashAdapter(
 
         fun firstAddress(accountType: AccountType): String {
             when (accountType) {
+                is AccountType.MpcVault -> return accountType.vault().address("ECASH")
                 is AccountType.Mnemonic -> {
                     val address = ECashKit.firstAddress(
                         accountType.seed,

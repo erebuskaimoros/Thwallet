@@ -1,5 +1,7 @@
 package io.horizontalsystems.walletkit.modules.balance.ui
 
+import io.horizontalsystems.walletkit.modules.mpc.MpcVaultPage
+import io.horizontalsystems.walletkit.modules.mpc.VaultAction
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -73,9 +75,11 @@ fun BalanceForAccount(
     val qrScannerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == Activity.RESULT_OK) {
-                viewModel.handleScannedData(
-                    result.data?.getStringExtra(ModuleField.SCAN_ADDRESS) ?: ""
-                )
+                val code = result.data?.getStringExtra(ModuleField.SCAN_ADDRESS).orEmpty()
+                if (code.startsWith("thwallet://mpc?")) {
+                    val action = if (code.startsWith("thwallet://mpc?type=sign&")) VaultAction.Cosign else VaultAction.Join
+                    navigation.slideFromRight(MpcVaultPage(action).also { it.scanned = code })
+                } else viewModel.handleScannedData(code)
             }
         }
 

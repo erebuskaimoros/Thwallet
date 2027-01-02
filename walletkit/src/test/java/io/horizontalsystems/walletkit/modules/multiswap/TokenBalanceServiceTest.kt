@@ -15,12 +15,16 @@ import io.horizontalsystems.walletkit.core.IReceiveAdapter
 import io.horizontalsystems.walletkit.core.chain.ChainPlugin
 import io.horizontalsystems.walletkit.core.chain.ChainRegistry
 import io.horizontalsystems.walletkit.core.chain.SpendPurpose
+import io.horizontalsystems.walletkit.core.supports
+import io.horizontalsystems.walletkit.entities.AccountType
 import io.horizontalsystems.walletkit.entities.Wallet
 import io.horizontalsystems.walletkit.modules.multiswap.action.ISwapProviderAction
 import io.horizontalsystems.walletkit.modules.nav3.HSNavigation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Before
@@ -67,7 +71,7 @@ class TokenBalanceServiceTest {
         override val balanceUpdatedFlow: Flow<Unit> = emptyFlow()
     }
 
-    private class FakeAdapterManager(private val adapter: IBalanceAdapter) : IAdapterManager {
+    private class FakeAdapterManager(private val adapter: Any) : IAdapterManager {
         override val adaptersReadyFlow: Flow<Map<Wallet, IAdapter>> = emptyFlow()
         override fun startAdapterManager() = Unit
         override suspend fun refresh() = Unit
@@ -97,6 +101,33 @@ class TokenBalanceServiceTest {
         adapter = FakeBalanceAdapter(BigDecimal("2"))
         service = TokenBalanceService(FakeAdapterManager(adapter), SpendPurpose.Send)
         service.setToken(zec)
+    }
+
+    @Test
+    fun receiveOnlyVaultZecCannotBecomeASpendSource() {
+        val vault = AccountType.MpcVault("a".repeat(64), "03" + "ab".repeat(32), "cd".repeat(32), "ef".repeat(32), 2, 3)
+        val receiveOnly = object : IAdapter, IReceiveAdapter {
+            override val receiveAddress = "t1"
+            override val isMainNet = true
+            override val debugInfo = ""
+            override fun start() = Unit
+            override fun stop() = Unit
+            override fun refresh() = Unit
+        }
+
+        // A previously enabled wallet can leave this adapter behind after the support policy changes.
+        val manager = FakeAdapterManager(receiveOnly)
+        for (purpose in listOf(SpendPurpose.Send, SpendPurpose.Swap)) {
+            val balance = TokenBalanceService(manager, purpose)
+            balance.setToken(zec)
+            balance.setAmount(BigDecimal.ONE)
+            balance.refresh()
+            assertNull(balance.stateFlow.value.balance)
+            assertTrue(balance.stateFlow.value.error is TokenNotEnabled)
+        }
+        assertFalse(zec.supports(vault))
+        assertFalse(zec.blockchainType.supports(vault))
+        assertTrue(plugin.requestedPurposes.isEmpty())
     }
 
     @Test

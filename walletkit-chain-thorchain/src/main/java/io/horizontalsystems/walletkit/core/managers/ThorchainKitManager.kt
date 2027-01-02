@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.walletkit.core.adapters.cosmosKey
 import android.util.Log
 import io.horizontalsystems.walletkit.core.AdapterState
 import io.horizontalsystems.walletkit.core.App
@@ -100,6 +101,7 @@ class ThorchainKitManager(
     fun getAddress(accountType: AccountType): String = kitAddress(accountType).toString()
 
     private fun kitAddress(accountType: AccountType): Address = when {
+        accountType is AccountType.MpcVault -> Address.fromPublicKey(accountType.cosmosKey(network), network)
         accountType is AccountType.Mnemonic -> ThorchainKit.getAddress(accountType.seed, network)
         accountType is AccountType.ThorchainAddress && network == Network.Mainnet -> Address.fromString(accountType.address, network)
         accountType is AccountType.MayachainAddress && network == Network.MayaMainnet -> Address.fromString(accountType.address, network)

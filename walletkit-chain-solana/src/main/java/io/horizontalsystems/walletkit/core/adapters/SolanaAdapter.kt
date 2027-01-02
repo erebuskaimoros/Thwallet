@@ -3,7 +3,9 @@ package io.horizontalsystems.walletkit.core.adapters
 import io.horizontalsystems.walletkit.core.AdapterState
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.BalanceData
+import io.horizontalsystems.walletkit.core.managers.MpcSolanaSigner
 import io.horizontalsystems.walletkit.core.managers.SolanaKitWrapper
+import io.horizontalsystems.walletkit.core.managers.mpcSolTransfer
 import io.horizontalsystems.solanakit.SolanaKit
 import io.horizontalsystems.solanakit.models.Address
 import io.horizontalsystems.solanakit.models.FullTransaction
@@ -52,6 +54,10 @@ class SolanaAdapter(kitWrapper: SolanaKitWrapper) : BaseSolanaAdapter(kitWrapper
     override suspend fun send(amount: BigDecimal, to: Address): FullTransaction {
         if (signer == null) throw Exception()
 
+        if (signer is MpcSolanaSigner) {
+            val lamports = amount.movePointRight(decimal).longValueExact()
+            return solanaKit.sendRawTransaction(mpcSolTransfer(signer.publicKey, to.publicKey, lamports), signer)
+        }
         return solanaKit.sendSol(to, amount.movePointRight(decimal).toLong(), signer)
     }
 

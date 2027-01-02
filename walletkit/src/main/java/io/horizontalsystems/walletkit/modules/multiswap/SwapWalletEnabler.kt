@@ -2,6 +2,7 @@ package io.horizontalsystems.walletkit.modules.multiswap
 
 import io.horizontalsystems.marketkit.models.BlockchainType
 import io.horizontalsystems.marketkit.models.Token
+import io.horizontalsystems.walletkit.core.canActivate
 import io.horizontalsystems.walletkit.core.managers.RestoreSettingType
 import io.horizontalsystems.walletkit.core.managers.RestoreSettings
 import io.horizontalsystems.walletkit.core.managers.RestoreSettingsManager
@@ -19,10 +20,10 @@ class SwapWalletEnabler(
         restoreSettingsManager::getSettingValueForCreatedAccount,
 ) {
 
-    // True when a wallet was enabled, false when it already was.
+    // True when a wallet was enabled, false if unsupported or already active.
     fun enableReceivingWallet(account: Account, token: Token): Boolean {
         val wallet = Wallet(token, account)
-        if (walletManager.activeWallets.contains(wallet)) return false
+        if (!wallet.canActivate || walletManager.activeWallets.contains(wallet)) return false
 
         saveDefaultRestoreSettings(account, token.blockchainType)
         walletManager.save(listOf(wallet))

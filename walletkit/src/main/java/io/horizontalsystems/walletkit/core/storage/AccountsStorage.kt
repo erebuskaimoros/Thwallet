@@ -4,6 +4,8 @@ import io.horizontalsystems.walletkit.core.IAccountsStorage
 import io.horizontalsystems.walletkit.entities.Account
 import io.horizontalsystems.walletkit.entities.AccountOrigin
 import io.horizontalsystems.walletkit.entities.AccountType
+import io.horizontalsystems.walletkit.entities.decodeMpcVault
+import io.horizontalsystems.walletkit.entities.encodeBackup
 import io.horizontalsystems.walletkit.entities.ActiveAccount
 
 class AccountsStorage internal constructor(
@@ -18,6 +20,7 @@ class AccountsStorage internal constructor(
 
     companion object {
         // account type codes stored in db
+        private const val MPC_VAULT = "mpc_vault"
         private const val MNEMONIC = "mnemonic"
         private const val PRIVATE_KEY = "private_key"
         private const val TRON_PRIVATE_KEY = "tron_private_key"
@@ -59,6 +62,7 @@ class AccountsStorage internal constructor(
                 .mapNotNull { record: AccountRecord ->
                     try {
                         val accountType = when (record.type) {
+                            MPC_VAULT -> decodeMpcVault(record.key!!.value)
                             MNEMONIC -> AccountType.Mnemonic(record.words!!.list, record.passphrase?.value ?: "")
                             PRIVATE_KEY -> AccountType.EvmPrivateKey(record.key!!.value.toBigInteger())
                             TRON_PRIVATE_KEY -> AccountType.TronPrivateKey(record.key!!.value.toBigInteger())
@@ -134,6 +138,10 @@ class AccountsStorage internal constructor(
         val accountType: String
 
         when (account.type) {
+            is AccountType.MpcVault -> {
+                key = SecretString(account.type.encodeBackup())
+                accountType = MPC_VAULT
+            }
             is AccountType.Mnemonic -> {
                 words = SecretList(account.type.words)
                 passphrase = SecretString(account.type.passphrase)

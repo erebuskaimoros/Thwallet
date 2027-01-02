@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import kotlin.math.absoluteValue
 
-class TonAdapter(tonKitWrapper: TonKitWrapper) : BaseTonAdapter(tonKitWrapper, 9) {
+class TonAdapter(private val tonKitWrapper: TonKitWrapper) : BaseTonAdapter(tonKitWrapper, 9) {
 
     private val _balanceUpdatedFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val _balanceStateUpdatedFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -78,7 +78,9 @@ class TonAdapter(tonKitWrapper: TonKitWrapper) : BaseTonAdapter(tonKitWrapper, 9
     }
 
     override suspend fun send(amount: BigDecimal, address: FriendlyAddress, memo: String?) {
-        tonKit.send(address, getSendAmount(amount), memo)
+        val vault = tonKitWrapper.vault
+        if (vault == null) tonKit.send(address, getSendAmount(amount), memo)
+        else MpcTonSigner.transfer(tonKit, vault, address, getSendAmount(amount), memo)
     }
 
     override suspend fun estimateFee(amount: BigDecimal, address: FriendlyAddress, memo: String?): BigDecimal {

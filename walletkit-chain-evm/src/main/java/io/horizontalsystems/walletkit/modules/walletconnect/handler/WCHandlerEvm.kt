@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.modules.walletconnect.handler
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.walletkit.core.managers.EvmBlockchainManager
 import io.horizontalsystems.walletkit.core.managers.EvmKitManagerRegistry
 import io.horizontalsystems.walletkit.core.UnsupportedAccountException
@@ -64,6 +65,7 @@ class WCHandlerEvm : IWCHandler {
 
     private fun getEvmAddress(account: Account, chain: Chain) =
         when (val accountType = account.type) {
+            is AccountType.MpcVault -> Address(accountType.vault().address("ETH"))
             is AccountType.Mnemonic -> {
                 val seed: ByteArray = accountType.seed
                 Signer.address(seed, chain)

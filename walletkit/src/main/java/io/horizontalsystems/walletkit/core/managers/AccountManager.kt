@@ -6,6 +6,9 @@ import io.horizontalsystems.walletkit.core.IAccountCleaner
 import io.horizontalsystems.walletkit.core.IAccountManager
 import io.horizontalsystems.walletkit.core.IAccountsStorage
 import io.horizontalsystems.walletkit.entities.Account
+import io.horizontalsystems.walletkit.entities.AccountType
+import io.horizontalsystems.walletkit.entities.mpcCoordinator
+import io.horizontalsystems.walletkit.entities.reconcileVaultAccounts
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -111,8 +114,15 @@ class AccountManager(
     }
 
     override fun delete(id: String) {
-        accountsCache.remove(id)
+        val vault = accountsCache.remove(id)?.type as? AccountType.MpcVault
         storage.delete(id)
+        // Another account, including one on a different PIN level, can share this vault.
+        if (vault != null && vault.vaultId.matches(Regex("[a-f0-9]{64}")) && storage.allAccounts(0).none {
+                (it.type as? AccountType.MpcVault)?.vaultId == vault.vaultId
+            }) {
+            mpcCoordinator.signingBus.active.value?.takeIf { it.vaultId == vault.vaultId }?.cancel()
+            mpcCoordinator.store.delete(vault.vaultId)
+        }
 
         _accountsFlow.tryEmit(accounts)
         _accountsDeletedFlow.tryEmit(Unit)
@@ -135,8 +145,17 @@ class AccountManager(
 
         accountsCache = storage.allAccounts(level).associateBy { it.id }.toMutableMap()
 
+        // Complete interrupted rotations before exposing accounts to wallet/adaptor observers.
+        // On storage errors retain the account. The staged share remains available for export.
+        reconcileVaultAccounts(accounts, onError = {
+            timber.log.Timber.w("Vault rotation could not be reconciled during account load")
+        }) { updated ->
+            storage.update(updated)
+            updateCache(updated)
+        }
         val activeAccountIdForLevel = storage.getActiveAccountId(level)
-        if (activeAccount == null || activeAccount?.id != activeAccountIdForLevel) {
+        if (activeAccount == null || activeAccount?.id != activeAccountIdForLevel ||
+            activeAccount?.type is AccountType.MpcVault) {
             activeAccount = accountsCache[activeAccountIdForLevel] ?: accounts.firstOrNull()
             _activeAccountStateFlow.update {
                 ActiveAccountState.ActiveAccount(activeAccount)

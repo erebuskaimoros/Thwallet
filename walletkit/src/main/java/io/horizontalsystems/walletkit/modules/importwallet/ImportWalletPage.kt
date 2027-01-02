@@ -1,5 +1,7 @@
 package io.horizontalsystems.walletkit.modules.importwallet
 
+import io.horizontalsystems.walletkit.modules.mpc.MpcVaultPage
+import io.horizontalsystems.walletkit.modules.mpc.VaultAction
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
@@ -147,10 +149,21 @@ private fun ImportWalletScreen(
 
             Section {
                 WalletType(
+                    icon = painterResource(R.drawable.ic_wallet_switch_24),
+                    title = stringResource(R.string.MpcVault_Title).hs,
+                    subtitle = stringResource(R.string.MpcVault_ImportDescription).hs,
+                    borderTop = false
+                ) {
+                    navigation.navigateWithTermsAccepted(
+                        MpcVaultPage(VaultAction.Import, input = ManageAccountsModule.Input(popUpToInclusiveId, inclusive)),
+                        NavigationType.SlideFromRight, StatPage.ImportWallet, StatPage.ImportWalletFromFiles
+                    )
+                }
+                WalletType(
                     icon = painterResource(R.drawable.ic_edit_24),
                     title = stringResource(R.string.ImportWallet_RecoveryPhrase).hs,
                     subtitle = stringResource(R.string.ImportWallet_RecoveryPhrase_Description).hs,
-                    borderTop = false
+                    borderTop = true
                 ) {
                     navigation.navigateWithTermsAccepted(
                         screen = RestoreAccountPage(ManageAccountsModule.Input(popUpToInclusiveId, inclusive)),

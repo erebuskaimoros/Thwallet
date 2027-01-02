@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.walletkit.entities.vault
 import android.util.Log
 import io.horizontalsystems.marketkit.models.TokenType
 import io.horizontalsystems.xrpkit.XrpKit
@@ -67,6 +68,7 @@ class XrpKitManager(
         if (this.kitWrapper == null) {
             val accountType = account.type
             this.kitWrapper = when (accountType) {
+                is AccountType.MpcVault,
                 is AccountType.Mnemonic,
                 is AccountType.XrpAddress -> createKitInstance(accountType, account)
 
@@ -84,14 +86,15 @@ class XrpKitManager(
     }
 
     private fun createKitInstance(accountType: AccountType, account: Account): XrpKitWrapper {
+        val urls = rpcSourceManager.rpcUrls()
         val kit = XrpKit.getInstance(
             App.instance,
             accountType.toXrpWallet(),
             Network.MainNet,
             account.id,
-            rpcUrls = rpcSourceManager.rpcUrls(),
+            rpcUrls = urls,
         )
-        return XrpKitWrapper(kit)
+        return XrpKitWrapper(kit, account.type as? AccountType.MpcVault, urls)
     }
 
     @Synchronized
@@ -168,7 +171,11 @@ class XrpKitManager(
     }
 }
 
-class XrpKitWrapper(val kit: XrpKit) {
+class XrpKitWrapper(
+    val kit: XrpKit,
+    internal val vault: AccountType.MpcVault? = null,
+    internal val rpcUrls: List<java.net.URL> = emptyList(),
+) {
     /**
      * Trust lines the kit had in storage when this wrapper was created, before the kit was
      * started: the baseline XrpAccountManager's restore-time auto-enable gate is keyed on.
@@ -183,6 +190,7 @@ fun XrpKit.SyncState.toAdapterState(): AdapterState = when (this) {
 }
 
 fun AccountType.toXrpWallet(): XrpWallet = when (this) {
+    is AccountType.MpcVault -> XrpWallet.WatchOnly(vault().address("XRP"))
     is AccountType.Mnemonic -> XrpWallet.Seed(seed)
     is AccountType.XrpAddress -> XrpWallet.WatchOnly(address)
     else -> throw IllegalArgumentException("Account type ${this.javaClass.simpleName} can not be converted to XrpWallet")

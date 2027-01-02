@@ -21,7 +21,7 @@ import java.math.BigDecimal
 
 /** Balance, receive and send adapter for native XRP. */
 class XrpAdapter(
-    xrpKitWrapper: XrpKitWrapper,
+    private val xrpKitWrapper: XrpKitWrapper,
 ) : BaseXrpAdapter(xrpKitWrapper) {
     private val coroutineScope = CoroutineScope(Dispatchers.Default)
 
@@ -111,6 +111,7 @@ class XrpAdapter(
     }
 
     override suspend fun send(amount: BigDecimal, address: String, destinationTag: Long?, memo: String?): String {
-        return kit.sendXrp(address, amount, destinationTag, memo).hash
+        val vault = xrpKitWrapper.vault ?: return kit.sendXrp(address, amount, destinationTag, memo).hash
+        return MpcXrpSigner.payment(kit, vault, xrpKitWrapper.rpcUrls, amount, address, destinationTag, memo)
     }
 }

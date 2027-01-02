@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.adapters
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.bitcoincore.BitcoinCore
 import io.horizontalsystems.bitcoincore.models.BalanceInfo
 import io.horizontalsystems.bitcoincore.models.BlockInfo
@@ -80,6 +81,7 @@ class DogecoinAdapter(
         internal const val confirmationsThreshold = 1
 
         fun firstAddress(accountType: AccountType): String = when (accountType) {
+            is AccountType.MpcVault -> accountType.vault().address("DOGE")
             is AccountType.Mnemonic -> DogecoinKit.firstAddress(
                 accountType.seed,
                 NetworkType.MainNet,
@@ -98,6 +100,15 @@ class DogecoinAdapter(
             val account = wallet.account
             val fullSyncStart = resolveDogecoinFullSyncStart(account.origin)
             return when (val accountType = account.type) {
+                is AccountType.MpcVault -> DogecoinKit.fromExternalPublicKey(
+                    context = App.instance,
+                    externalPublicKey = accountType.vault().publicKey("DOGE"),
+                    walletId = account.id,
+                    syncMode = syncMode,
+                    networkType = NetworkType.MainNet,
+                    confirmationsThreshold = confirmationsThreshold,
+                    fullSyncStart = fullSyncStart,
+                )
                 is AccountType.HdExtendedKey -> DogecoinKit(
                     context = App.instance,
                     extendedKey = accountType.hdExtendedKey,

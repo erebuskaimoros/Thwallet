@@ -12,6 +12,8 @@ import io.horizontalsystems.tronkit.models.RpcSource
 import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.Network
 import io.horizontalsystems.tronkit.transaction.Fee
+import io.horizontalsystems.tronkit.network.TronGridProvider
+import io.horizontalsystems.tronkit.transaction.TransactionSender
 import io.horizontalsystems.tronkit.transaction.Signer
 import io.horizontalsystems.walletkit.core.toRawHexString
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +27,7 @@ abstract class BaseTronAdapter(
 ) : IAdapter, IBalanceAdapter, IReceiveAdapter, ISendTronAdapter {
 
     val tronKit = tronKitWrapper.tronKit
+    private val vault = tronKitWrapper.vault
     protected val signer: Signer? = tronKitWrapper.signer
     private val rpcSource: RpcSource? = tronKitWrapper.rpcSource
 
@@ -53,33 +56,38 @@ abstract class BaseTronAdapter(
     }
 
     override suspend fun send(contract: Contract, feeLimit: Long?): String {
-        if (signer == null) throw Exception()
-
-        return tronKit.send(contract, signer, feeLimit)
+        if (vault != null) {
+            val source = requireNotNull(rpcSource).endpoints.first()
+            val node = TronGridProvider(source.url, source.apiKeys, source.auth)
+            val created = TransactionSender(node).createTransaction(contract, feeLimit)
+            return send(created)
+        }
+        return tronKit.send(contract, requireNotNull(signer), feeLimit)
     }
 
     override suspend fun send(createdTransaction: CreatedTransaction): String {
-        if (signer == null) throw Exception()
-
-        return tronKit.send(createdTransaction, signer)
+        val activeSigner = vault?.let { MpcTronSigner(it, createdTransaction) } ?: requireNotNull(signer)
+        return tronKit.send(createdTransaction, activeSigner)
     }
 
     override suspend fun sendRawTransaction(
         rawTransactionJson: String,
         createdTransaction: CreatedTransaction,
     ): String {
-        val activeSigner = signer ?: throw IllegalStateException("Tron signer is not available")
         if (!TronRawTransactionBroadcaster.hasRawDataMemo(rawTransactionJson)) {
-            return tronKit.send(createdTransaction, activeSigner)
+            return send(createdTransaction)
         }
-        val activeRpcSource = rpcSource ?: throw IllegalStateException("Tron RPC source is not available")
-        val signatureHex = activeSigner.sign(createdTransaction).toRawHexString()
+        val activeRpcSource = rpcSource?.endpoints?.first() ?: throw IllegalStateException("Tron RPC source is not available")
+        val signature = if (vault != null) {
+            MpcTronSigner(vault, createdTransaction).sign(createdTransaction.txID.hexToByteArray())
+        } else requireNotNull(signer).sign(createdTransaction)
+        val encodedSignature = signature.toRawHexString()
         val signedJson = TronRawTransactionBroadcaster.buildSignedBroadcastJson(
             rawTransactionJson = rawTransactionJson,
-            signatureHex = signatureHex,
+            signatureHex = encodedSignature,
         )
         val txHash = TronRawTransactionBroadcaster.broadcastSignedTransaction(
-            baseUrl = activeRpcSource.urls.first(),
+            baseUrl = activeRpcSource.url,
             apiKeys = activeRpcSource.apiKeys,
             auth = activeRpcSource.auth,
             signedJson = signedJson,

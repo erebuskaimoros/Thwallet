@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.adapters
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.bitcoincore.BitcoinCore
 import io.horizontalsystems.bitcoincore.models.BalanceInfo
 import io.horizontalsystems.bitcoincore.models.BlockInfo
@@ -98,6 +99,14 @@ class BitcoinAdapter(
             val account = wallet.account
 
             when (val accountType = account.type) {
+                is AccountType.MpcVault -> return BitcoinKit.fromExternalPublicKey(
+                    context = App.instance,
+                    externalPublicKey = accountType.vault().publicKey("BTC"),
+                    walletId = account.id,
+                    syncMode = syncMode,
+                    networkType = NetworkType.MainNet,
+                    confirmationsThreshold = confirmationsThreshold,
+                )
                 is AccountType.HdExtendedKey -> {
                     return BitcoinKit(
                         context = App.instance,
@@ -142,6 +151,7 @@ class BitcoinAdapter(
 
         fun firstAddress(accountType: AccountType, tokenType: TokenType): String {
             when (accountType) {
+                is AccountType.MpcVault -> return accountType.vault().address("BTC")
                 is AccountType.Mnemonic -> {
                     val seed = accountType.seed
                     val derivation = tokenType.derivation ?: throw IllegalArgumentException()

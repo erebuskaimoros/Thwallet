@@ -11,6 +11,11 @@ import io.horizontalsystems.walletkit.modules.multiswap.action.ISwapProviderActi
 import io.horizontalsystems.marketkit.models.Token
 import java.math.BigDecimal
 
+// The manager's generic type is erased. A receive-only adapter may still exist
+// for a wallet previously enabled on this device or restored from a backup.
+internal fun IAdapterManager.balanceAdapterForToken(token: Token): IBalanceAdapter? =
+    getAdapterForToken<Any>(token) as? IBalanceAdapter
+
 class TokenBalanceService(
     private val adapterManager: IAdapterManager,
     private val purpose: SpendPurpose,
@@ -79,7 +84,7 @@ class TokenBalanceService(
 
     private fun refreshAvailableBalance() {
         val token = token
-        adapter = token?.let { adapterManager.getAdapterForToken<IBalanceAdapter>(it) }
+        adapter = token?.let { adapterManager.balanceAdapterForToken(it) }
         balance = token?.let { adapter?.spendBalance(it) }
     }
 

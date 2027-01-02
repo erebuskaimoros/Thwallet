@@ -2,6 +2,7 @@ package io.horizontalsystems.walletkit.core.managers
 
 import io.horizontalsystems.walletkit.core.IAccountManager
 import io.horizontalsystems.walletkit.core.IWalletStorage
+import io.horizontalsystems.walletkit.core.canActivate
 import io.horizontalsystems.walletkit.core.collectSafely
 import io.horizontalsystems.walletkit.entities.Account
 import io.horizontalsystems.walletkit.entities.EnabledWallet
@@ -67,11 +68,12 @@ class WalletManager(
 
     @Synchronized
     fun handle(newWallets: List<Wallet>, deletedWallets: List<Wallet>) {
-        storage.save(newWallets)
+        val supportedWallets = newWallets.filter { it.canActivate }
+        storage.save(supportedWallets)
         storage.delete(deletedWallets)
 
         val activeAccount = accountManager.activeAccount
-        walletsSet.addAll(newWallets.filter { it.account == activeAccount })
+        walletsSet.addAll(supportedWallets.filter { it.account == activeAccount })
         walletsSet.removeAll(deletedWallets)
         notifyActiveWallets()
     }
@@ -86,6 +88,18 @@ class WalletManager(
 
     private fun notifyActiveWallets() {
         _activeWalletsUpdatedFlow.tryEmit(walletsSet.toList())
+    }
+
+    // Account and Wallet compare by ID. Emit the removal first so even a same-quorum
+    // rotation replaces captured signers, without deleting the user's enabled wallets.
+    @Synchronized
+    internal fun refreshVaultAdapters(account: Account) {
+        if (accountManager.activeAccount?.id != account.id) return
+        val updated = walletsSet.map { if (it.account.id == account.id) it.copy(account = account) else it }
+        walletsSet.removeAll { it.account.id == account.id }
+        notifyActiveWallets()
+        setWallets(updated)
+        notifyActiveWallets()
     }
 
     // Re-emit the current active wallets to (re)initialize adapters without tearing existing ones
@@ -114,7 +128,7 @@ class WalletManager(
     @Synchronized
     private fun setWallets(activeWallets: List<Wallet>) {
         walletsSet.clear()
-        walletsSet.addAll(activeWallets)
+        activeWallets.filterTo(walletsSet) { it.canActivate }
     }
 
     fun saveEnabledWallets(enabledWallets: List<EnabledWallet>) {

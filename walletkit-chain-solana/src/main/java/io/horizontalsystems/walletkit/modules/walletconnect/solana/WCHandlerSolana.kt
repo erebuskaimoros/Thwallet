@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.modules.walletconnect.solana
 
+import io.horizontalsystems.solanakit.ISigner
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.managers.SolanaKitManager
 import io.horizontalsystems.walletkit.entities.Account
@@ -22,7 +23,7 @@ class WCHandlerSolana(private val solanaKitManager: SolanaKitManager) : IWCHandl
         return when (request.method) {
             "solana_signMessage" -> WCActionSolanaSignMessage(
                 request.params,
-                signer(),
+                signer() as? Signer ?: throw WCSolanaHelper.NoSignerException(),
                 expectedPubkey = activeSolanaAddress(),
             )
 
@@ -49,15 +50,10 @@ class WCHandlerSolana(private val solanaKitManager: SolanaKitManager) : IWCHandl
         }
     }
 
-    // Only Mnemonic accounts can sign for Solana. Watch-only (SolanaAddress) accounts have no key,
-    // and other types (e.g. an EvmPrivateKey active account switched to after this session was
-    // approved) have no Solana key at all — for those, SolanaKitManager.getSolanaKitWrapper would
-    // throw UnsupportedAccountException. Guard the type up front so we neither spin up the kit for a
-    // non-signing account nor leak that exception; a NoSignerException here is caught by
-    // WCManager.getActionForRequest and surfaced as an error screen.
-    private fun signer(): Signer {
+    // Personal messages are unavailable to vaults. Only transactions can be independently reviewed.
+    private fun signer(): ISigner {
         val account = App.accountManager.activeAccount ?: throw WCSolanaHelper.NoSignerException()
-        if (account.type !is AccountType.Mnemonic) throw WCSolanaHelper.NoSignerException()
+        if (account.type !is AccountType.Mnemonic && account.type !is AccountType.MpcVault) throw WCSolanaHelper.NoSignerException()
         return solanaKitManager.getSolanaKitWrapper(account).signer ?: throw WCSolanaHelper.NoSignerException()
     }
 
@@ -79,7 +75,7 @@ class WCHandlerSolana(private val solanaKitManager: SolanaKitManager) : IWCHandl
         // (e.g. EvmPrivateKey) must contribute nothing rather than throw, otherwise
         // approval would break even for EVM-only dApps.
         val accountType = account.type
-        if (accountType !is AccountType.Mnemonic && accountType !is AccountType.SolanaAddress) {
+        if (accountType !is AccountType.Mnemonic && accountType !is AccountType.MpcVault && accountType !is AccountType.SolanaAddress) {
             return emptyList()
         }
 

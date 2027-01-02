@@ -33,6 +33,7 @@ class WatchAddressService(
         val tokenQueries = buildList {
             when (accountType) {
                 is AccountType.Mnemonic,
+                is AccountType.MpcVault,
                 is AccountType.MoneroMnemonic,
                 is AccountType.EvmPrivateKey,
                 is AccountType.TronPrivateKey,

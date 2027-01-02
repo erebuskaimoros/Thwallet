@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.adapters
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.bitcoincore.BitcoinCore
 import io.horizontalsystems.bitcoincore.models.BalanceInfo
 import io.horizontalsystems.bitcoincore.models.BlockInfo
@@ -80,6 +81,7 @@ class DashAdapter(
 
         fun firstAddress(accountType: AccountType): String {
             when (accountType) {
+                is AccountType.MpcVault -> return accountType.vault().address("DASH")
                 is AccountType.Mnemonic -> {
                     val address = DashKit.firstAddress(
                         accountType.seed,
@@ -107,6 +109,14 @@ class DashAdapter(
             val account = wallet.account
 
             when (val accountType = account.type) {
+                is AccountType.MpcVault -> return DashKit.fromExternalPublicKey(
+                    context = App.instance,
+                    externalPublicKey = accountType.vault().publicKey("DASH"),
+                    walletId = account.id,
+                    syncMode = syncMode,
+                    networkType = NetworkType.MainNet,
+                    confirmationsThreshold = confirmationsThreshold,
+                )
                 is AccountType.HdExtendedKey -> {
                     return DashKit(
                         context = App.instance,

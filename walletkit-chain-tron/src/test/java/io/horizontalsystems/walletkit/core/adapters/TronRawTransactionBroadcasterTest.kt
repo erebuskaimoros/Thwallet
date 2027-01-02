@@ -39,21 +39,30 @@ class TronRawTransactionBroadcasterTest {
     private val usdtHex = "41a614f803b6fd780986a42c78ec9c7f77e6ded13c"
 
     @Test
-    fun `buildSignedBroadcastJson preserves raw_data data memo that TronKit RawData DTO drops`() {
+    fun `TronKit round trips the exact memo and signed transaction fields`() {
+        val rawTxJson = sampleTransferTxJson(memoHex)
+        val original = JsonParser.parseString(rawTxJson).asJsonObject
+        val gson = Gson()
+        val createdTx = gson.fromJson(rawTxJson, CreatedTransaction::class.java)
+        assertEquals(memoHex, createdTx.raw_data.data)
+        assertNull(gson.fromJson(sampleTransferTxJson(null), CreatedTransaction::class.java).raw_data.data)
+
+        val roundTrip = JsonParser.parseString(gson.toJson(createdTx)).asJsonObject
+        assertEquals(memoHex, roundTrip.getAsJsonObject("raw_data").get("data").asString)
+        assertEquals(original.get("raw_data_hex"), roundTrip.get("raw_data_hex"))
+        assertEquals(original.get("txID"), roundTrip.get("txID"))
+    }
+
+    @Test
+    fun `buildSignedBroadcastJson adds only the signature and preserves the complete transaction and memo`() {
         val rawTxJson = sampleTransferTxJson(memoHex)
 
         assertTrue(TronRawTransactionBroadcaster.hasRawDataMemo(rawTxJson))
         assertFalse(TronRawTransactionBroadcaster.hasRawDataMemo(sampleTransferTxJson(null)))
 
-        // Confirm TronKit's CreatedTransaction + Contract.from still parse live-shaped TRX & USDT txs
-        val gson = Gson()
-        val createdTx = gson.fromJson(rawTxJson, CreatedTransaction::class.java)
+        val createdTx = Gson().fromJson(rawTxJson, CreatedTransaction::class.java)
         val parsedContract = Contract.from(createdTx.raw_data.contract.single())
         assertTrue(parsedContract is TransferContract)
-
-        // Confirm TronKit's Gson re-serialization DROPS raw_data.data (the bug we work around)
-        val kitReserialized = JsonParser.parseString(gson.toJson(createdTx)).asJsonObject
-        assertFalse(kitReserialized.getAsJsonObject("raw_data").has("data"))
 
         // Sign with real TronKit Signer and verify our broadcaster preserves raw_data.data verbatim
         val signer = Signer(BigInteger("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef", 16))
@@ -68,6 +77,7 @@ class TronRawTransactionBroadcasterTest {
         assertEquals(memoHex, signedObj.getAsJsonObject("raw_data").get("data").asString)
         assertEquals(1, signedObj.getAsJsonArray("signature").size())
         assertEquals(signatureHex, signedObj.getAsJsonArray("signature")[0].asString)
+        assertEquals(JsonParser.parseString(rawTxJson), signedObj.deepCopy().apply { remove("signature") })
     }
 
     @Test
@@ -164,6 +174,7 @@ class TronRawTransactionBroadcasterTest {
         assertEquals(listOf("key-1", "key-2"), seenKeys)
         assertTrue(capturedAuth!!.startsWith("Basic "))
 
+        assertEquals(signedJson, capturedBody)
         val posted = JsonParser.parseString(capturedBody).asJsonObject
         assertEquals(memoHex, posted.getAsJsonObject("raw_data").get("data").asString)
         assertEquals("ab".repeat(65), posted.getAsJsonArray("signature")[0].asString)

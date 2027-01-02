@@ -99,7 +99,9 @@ class StellarAdapter(
     }
 
     override suspend fun send(amount: BigDecimal, address: String, memo: String?) {
-        if (stellarKit.doesAccountExist(address)) {
+        if (vault != null) {
+            MpcStellarSigner.payment(stellarKit, vault, address, amount, memo)
+        } else if (stellarKit.doesAccountExist(address)) {
             stellarKit.sendNative(address, amount, memo)
         } else {
             stellarKit.createAccount(address, amount, memo)

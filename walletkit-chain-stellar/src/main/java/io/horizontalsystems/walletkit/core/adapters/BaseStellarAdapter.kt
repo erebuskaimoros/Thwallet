@@ -9,6 +9,7 @@ import io.horizontalsystems.walletkit.core.managers.StellarKitWrapper
 abstract class BaseStellarAdapter(
     stellarKitWrapper: StellarKitWrapper
 ): IAdapter, IBalanceAdapter, IReceiveAdapter, ISendStellarAdapter {
+    protected val vault = stellarKitWrapper.vault
     protected val stellarKit = stellarKitWrapper.stellarKit
     override val receiveAddress: String = stellarKit.receiveAddress
 
@@ -20,6 +21,7 @@ abstract class BaseStellarAdapter(
     override val isMainNet = stellarKit.isMainNet
 
     override suspend fun send(transactionEnvelope: String) {
-        stellarKit.sendTransaction(transactionEnvelope)
+        if (vault == null) stellarKit.sendTransaction(transactionEnvelope)
+        else stellarKit.sendTransaction(transactionEnvelope, MpcStellarSigner(vault, stellarKit, transactionEnvelope))
     }
 }

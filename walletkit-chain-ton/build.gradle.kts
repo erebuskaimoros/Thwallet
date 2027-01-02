@@ -32,6 +32,12 @@ dependencies {
     api(project(":walletkit"))
 
     api(libs.kit.ton)
+    // TonKit exposes these types in its transfer API but declares them as runtime dependencies.
+    val tonKotlin = "0.2.15"
+    implementation("org.ton:ton-kotlin-api:$tonKotlin")
+    implementation("org.ton:ton-kotlin-block:$tonKotlin")
+    implementation("org.ton:ton-kotlin-cell:$tonKotlin")
+    implementation("org.ton:ton-kotlin-bitstring:$tonKotlin")
 
     testImplementation(libs.junit)
 }

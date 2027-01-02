@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.BackgroundManager
 import io.horizontalsystems.walletkit.core.BackgroundManagerState
@@ -87,6 +88,7 @@ class TronKitManager(
         if (this.tronKitWrapper == null) {
             val accountType = account.type
             this.tronKitWrapper = when (accountType) {
+                is AccountType.MpcVault -> createKitInstance(AccountType.TronAddress(accountType.vault().address("TRON")), account)
                 is AccountType.Mnemonic -> createKitInstance(accountType, account)
                 is AccountType.TronAddress -> createKitInstance(accountType, account)
                 is AccountType.TronPrivateKey -> createKitInstance(accountType, account)
@@ -139,7 +141,7 @@ class TronKitManager(
             walletId = account.id
         )
 
-        return TronKitWrapper(kit, null, rpcSource)
+        return TronKitWrapper(kit, null, rpcSource, account.type as? AccountType.MpcVault)
     }
 
     private fun createWatchKitInstance(base58Address: String, account: Account): TronKitWrapper {
@@ -219,6 +221,7 @@ class TronKitManager(
     }
 
     fun getAddress(account: Account) = when (val type = account.type) {
+        is AccountType.MpcVault -> type.vault().address("TRON")
         is AccountType.TronAddress -> type.address
         is AccountType.Mnemonic -> TronKit.getAddress(type.seed, network).base58
         is AccountType.TronPrivateKey -> Signer.address(type.key, network).base58
@@ -232,4 +235,5 @@ class TronKitWrapper(
     val tronKit: TronKit,
     val signer: Signer?,
     val rpcSource: RpcSource? = null,
+    internal val vault: AccountType.MpcVault? = null,
 )

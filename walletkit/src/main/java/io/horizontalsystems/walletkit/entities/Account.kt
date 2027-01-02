@@ -118,6 +118,17 @@ sealed class CexType {
 sealed class AccountType {
 
     @Serializable
+    data class MpcVault(
+        val vaultId: String,
+        val ecdsaPubKeyHex: String,
+        val eddsaPubKeyHex: String,
+        val chainCodeHex: String,
+        val threshold: Int,
+        val signerCount: Int,
+        val isFastVault: Boolean = false
+    ) : AccountType()
+
+    @Serializable
     data class EvmAddress(val address: String) : AccountType()
 
     @Serializable
@@ -350,6 +361,7 @@ sealed class AccountType {
                     Translator.getString(R.string.ManageAccount_NWords, words.size)
                 }
             }
+            is MpcVault -> "Thwallet Vault (${threshold}-of-${signerCount})"
             is BitcoinAddress -> "BTC Address"
             is EvmAddress -> "EVM Address"
             is SolanaAddress -> "Solana Address"
@@ -386,6 +398,7 @@ sealed class AccountType {
             is Mnemonic -> {
                 listOf(Derivation.bip44, Derivation.bip49, Derivation.bip84, Derivation.bip86)
             }
+            is MpcVault -> listOf(Derivation.bip84, Derivation.bip44)
             is HdExtendedKey -> {
                 hdExtendedKey.purposes.map { it.derivation }
             }
@@ -428,18 +441,19 @@ sealed class AccountType {
 
     val canAddTokens: Boolean
         get() = when (this) {
-            is Mnemonic, is EvmPrivateKey -> true
+            is MpcVault, is Mnemonic, is EvmPrivateKey -> true
             else -> false
         }
 
     val supportsWalletConnect: Boolean
         get() = when (this) {
-            is Mnemonic, is EvmPrivateKey -> true
+            is MpcVault, is Mnemonic, is EvmPrivateKey -> true
             else -> false
         }
 
     val isWatchAccountType: Boolean
         get() = when (this) {
+            is MpcVault -> false
             is EvmAddress -> true
             is SolanaAddress -> true
             is TronAddress -> true

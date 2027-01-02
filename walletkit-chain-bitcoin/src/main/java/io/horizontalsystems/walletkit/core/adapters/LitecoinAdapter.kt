@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.adapters
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.bitcoincore.BitcoinCore
 import io.horizontalsystems.bitcoincore.models.BalanceInfo
 import io.horizontalsystems.bitcoincore.models.BlockInfo
@@ -95,6 +96,14 @@ class LitecoinAdapter(
             val account = wallet.account
 
             when (val accountType = account.type) {
+                is AccountType.MpcVault -> return LitecoinKit.fromExternalPublicKey(
+                    context = App.instance,
+                    externalPublicKey = accountType.vault().publicKey("LTC"),
+                    walletId = account.id,
+                    syncMode = syncMode,
+                    networkType = NetworkType.MainNet,
+                    confirmationsThreshold = confirmationsThreshold,
+                )
                 is AccountType.HdExtendedKey -> {
                     return LitecoinKit(
                         context = App.instance,
@@ -138,6 +147,7 @@ class LitecoinAdapter(
 
         fun firstAddress(accountType: AccountType, tokenType: TokenType) : String {
             when (accountType) {
+                is AccountType.MpcVault -> return accountType.vault().address("LTC")
                 is AccountType.Mnemonic -> {
                     val seed = accountType.seed
                     val derivation = tokenType.derivation ?: throw IllegalArgumentException()

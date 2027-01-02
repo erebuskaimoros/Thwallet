@@ -1,5 +1,9 @@
 package io.horizontalsystems.walletkit.modules.manageaccount
 
+import io.horizontalsystems.walletkit.modules.mpc.MpcVaultPage
+import io.horizontalsystems.walletkit.modules.mpc.VaultAction
+import io.horizontalsystems.walletkit.entities.AccountType
+import io.horizontalsystems.walletkit.uiv3.components.controls.HSButton
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -162,6 +166,11 @@ fun ManageAccountScreen(navigation: HSNavigation, accountId: String) {
                     HeaderNote.None -> Unit
                 }
 
+                if (viewModel.account.type is AccountType.MpcVault) {
+                    HSButton(modifier = Modifier.fillMaxWidth().padding(16.dp), title = stringResource(R.string.MpcVault_Manage)) {
+                        navigation.slideFromRight(MpcVaultPage(VaultAction.Settings, accountId))
+                    }
+                }
                 KeyActions(viewModel, navigation)
 
                 if (viewState.backupActions.isNotEmpty()) {

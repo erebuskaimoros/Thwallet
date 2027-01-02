@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.modules.walletconnect.solana
 
+import io.horizontalsystems.solanakit.SolanaKit
 import android.util.Base64
 import com.google.gson.GsonBuilder
 import io.horizontalsystems.walletkit.R
@@ -11,7 +12,7 @@ import io.horizontalsystems.walletkit.modules.sendevmtransaction.ViewItem
 import io.horizontalsystems.walletkit.modules.walletconnect.request.AbstractWCAction
 import io.horizontalsystems.walletkit.modules.walletconnect.request.WCActionState
 import io.horizontalsystems.walletkit.ui.compose.TranslatableString
-import io.horizontalsystems.solanakit.Signer
+import io.horizontalsystems.solanakit.ISigner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -23,7 +24,7 @@ import kotlinx.coroutines.withContext
 //   multiple -> params { transactions: [<base64>, ...] }  -> { transactions: [<base64>, ...] }
 class WCActionSolanaSignTransaction(
     private val paramsJsonStr: String,
-    private val signer: Signer,
+    private val signer: ISigner,
     private val multiple: Boolean,
     private val walletAddress: String?,
 ) : AbstractWCAction() {
@@ -90,8 +91,8 @@ class WCActionSolanaSignTransaction(
         }
     }
 
-    private fun signAndReserialize(rawTransaction: ByteArray): SignedTransaction {
-        val signed = signer.signTransaction(rawTransaction)
+    private suspend fun signAndReserialize(rawTransaction: ByteArray): SignedTransaction {
+        val signed = SolanaKit.signTransaction(rawTransaction, signer)
 
         return SignedTransaction(
             base64 = Base64.encodeToString(signed.serializedTransaction, Base64.NO_WRAP),

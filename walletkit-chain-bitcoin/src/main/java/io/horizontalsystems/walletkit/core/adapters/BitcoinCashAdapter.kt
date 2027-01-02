@@ -1,5 +1,6 @@
 package io.horizontalsystems.walletkit.core.adapters
 
+import io.horizontalsystems.walletkit.entities.vault
 import io.horizontalsystems.bitcoincash.BitcoinCashKit
 import io.horizontalsystems.bitcoincash.BitcoinCashKit.NetworkType
 import io.horizontalsystems.bitcoincash.MainNetBitcoinCash
@@ -94,6 +95,14 @@ class BitcoinCashAdapter(
             val account = wallet.account
             val networkType = getNetworkType(addressType.kitCoinType)
             when (val accountType = account.type) {
+                is AccountType.MpcVault -> return BitcoinCashKit.fromExternalPublicKey(
+                    context = App.instance,
+                    externalPublicKey = accountType.vault().publicKey("BCH"),
+                    walletId = account.id,
+                    syncMode = syncMode,
+                    networkType = networkType,
+                    confirmationsThreshold = confirmationsThreshold,
+                )
                 is AccountType.HdExtendedKey -> {
                     return BitcoinCashKit(
                         context = App.instance,
@@ -155,6 +164,7 @@ class BitcoinCashAdapter(
             val networkType = NetworkType.MainNet(kitCoinType)
 
             when (accountType) {
+                is AccountType.MpcVault -> return accountType.vault().address("BCH")
                 is AccountType.Mnemonic -> {
                     val seed = accountType.seed
 

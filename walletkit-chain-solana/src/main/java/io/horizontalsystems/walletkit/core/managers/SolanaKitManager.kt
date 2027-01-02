@@ -1,5 +1,7 @@
 package io.horizontalsystems.walletkit.core.managers
 
+import io.horizontalsystems.walletkit.entities.vault
+import io.horizontalsystems.solanakit.ISigner
 import io.horizontalsystems.walletkit.core.App
 import io.horizontalsystems.walletkit.core.BackgroundManager
 import io.horizontalsystems.walletkit.core.BackgroundManagerState
@@ -63,6 +65,15 @@ class SolanaKitManager(
         if (this.solanaKitWrapper == null) {
             val accountType = account.type
             this.solanaKitWrapper = when (accountType) {
+                is AccountType.MpcVault -> {
+                    val kit = SolanaKit.getInstance(
+                        application = App.instance,
+                        addressString = accountType.vault().address("SOL"),
+                        rpcSource = rpcSourceManager.rpcSource,
+                        walletId = account.id
+                    )
+                    SolanaKitWrapper(kit, MpcSolanaSigner(accountType))
+                }
                 is AccountType.Mnemonic -> {
                     createKitInstanceFromMnemonic(accountType, account)
                 }
@@ -186,6 +197,7 @@ class SolanaKitManager(
     }
 
     fun getAddress(accountType: AccountType) = when (accountType) {
+        is AccountType.MpcVault -> accountType.vault().address("SOL")
         is AccountType.Mnemonic -> Signer.address(accountType.seed)
         is AccountType.SolanaAddress -> accountType.address
         else -> throw UnsupportedAccountException()
@@ -193,4 +205,4 @@ class SolanaKitManager(
 
 }
 
-class SolanaKitWrapper(val solanaKit: SolanaKit, val signer: Signer?)
+class SolanaKitWrapper(val solanaKit: SolanaKit, val signer: ISigner?)

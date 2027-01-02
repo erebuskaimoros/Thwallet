@@ -86,6 +86,9 @@ class SendTronFeeService(private val adapter: ISendTronAdapter, private val feeT
                             fee.feeInSuns.toBigDecimal().movePointLeft(feeToken.decimals)
                     }
 
+                    // A memo is a flat fee included in totalFee below. It consumes no resource points.
+                    is Fee.Memo -> Unit
+
                     is Fee.Bandwidth -> {
                         bandwidth = "${fee.points} Bandwidth"
                     }

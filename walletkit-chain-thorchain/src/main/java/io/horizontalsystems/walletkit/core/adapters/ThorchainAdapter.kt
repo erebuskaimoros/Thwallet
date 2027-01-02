@@ -153,6 +153,15 @@ class ThorchainAdapter(
         memo: String?,
         feeAmount: BigDecimal?
     ): String {
+        val vault = wallet.account.type as? AccountType.MpcVault
+        if (vault != null) {
+            val unsigned = thorchainKit.buildSignDoc(
+                Address.fromString(address, thorchainKit.network), toBaseUnits(amount, thorchainKit.decimals),
+                denom, memo, vault.cosmosKey(thorchainKit.network),
+                feeAmount?.let { toBaseUnits(it, thorchainKit.decimals) }
+            )
+            return thorchainKit.signAndBroadcast(vault, unsigned)
+        }
         return thorchainKit.send(
             to = Address.fromString(address, thorchainKit.network),
             amount = toBaseUnits(amount, thorchainKit.decimals),
@@ -164,6 +173,14 @@ class ThorchainAdapter(
     }
 
     suspend fun deposit(asset: String, amount: BigDecimal, memo: String): String {
+        val vault = wallet.account.type as? AccountType.MpcVault
+        if (vault != null) {
+            val unsigned = thorchainKit.buildSignDoc(
+                Asset.fromString(asset), toBaseUnits(amount, thorchainKit.decimals), memo,
+                vault.cosmosKey(thorchainKit.network)
+            )
+            return thorchainKit.signAndBroadcast(vault, unsigned)
+        }
         return thorchainKit.deposit(
             asset = Asset.fromString(asset),
             amount = toBaseUnits(amount, thorchainKit.decimals),

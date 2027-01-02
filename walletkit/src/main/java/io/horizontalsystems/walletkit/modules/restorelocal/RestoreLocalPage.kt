@@ -43,6 +43,7 @@ import io.horizontalsystems.walletkit.modules.main.MainModule
 import io.horizontalsystems.walletkit.modules.manageaccounts.ManageAccountsModule
 import io.horizontalsystems.walletkit.modules.nav3.HSNavigation
 import io.horizontalsystems.walletkit.modules.nav3.HSPage
+import io.horizontalsystems.walletkit.entities.restoredBackupFlag
 import io.horizontalsystems.walletkit.modules.restoreaccount.RestoreViewModel
 import io.horizontalsystems.walletkit.modules.restoreaccount.restore_select_coins
 import io.horizontalsystems.walletkit.serializers.HSScreenKClassSerializer
@@ -206,8 +207,8 @@ private fun RestoreLocalScreen(
             mainViewModel.setAccountData(
                 accountType,
                 viewModel.accountName,
-                uiState.manualBackup,
-                true,
+                accountType.restoredBackupFlag(uiState.manualBackup),
+                accountType.restoredBackupFlag(true),
                 statPage
             )
             keyboardController?.hide()

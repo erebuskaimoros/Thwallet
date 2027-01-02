@@ -2,6 +2,7 @@ package io.horizontalsystems.walletkit.modules.manageaccount
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -20,7 +21,8 @@ class ManageAccountViewModel(
     private val accountManager: IAccountManager
 ) : ViewModel() {
 
-    val account: Account = accountManager.account(accountId)!!
+    var account by mutableStateOf(requireNotNull(accountManager.account(accountId)), referentialEqualityPolicy())
+        private set
 
     var viewState by mutableStateOf(
         ManageAccountModule.ViewState(
@@ -54,8 +56,8 @@ class ManageAccountViewModel(
     }
 
     fun onSave() {
-        val account = account.copy(name = newName)
-        accountManager.update(account)
+        val latest = accountManager.account(account.id) ?: return
+        accountManager.update(latest.copy(name = newName))
         viewState = viewState.copy(closeScreen = true)
     }
 
@@ -64,7 +66,7 @@ class ManageAccountViewModel(
     }
 
     private fun getBackupItems(account: Account): List<BackupItem> {
-        if (account.isWatchAccount) {
+        if (account.isWatchAccount || account.type is AccountType.MpcVault) {
             return emptyList()
         }
         if (account.type is AccountType.HdExtendedKey
@@ -140,13 +142,14 @@ class ManageAccountViewModel(
                 KeyAction.RecoveryPhrase,
             )
             // Passkey account: the key lives in the passkey; nothing to export.
-            is AccountType.Passkey -> listOf()
+            is AccountType.MpcVault, is AccountType.Passkey -> listOf()
         }
     }
 
     private fun handleUpdatedAccounts(accounts: List<Account>) {
-        val account = accounts.find { it.id == account.id }
-        viewState = if (account != null) {
+        val updated = accounts.find { it.id == account.id }
+        viewState = if (updated != null) {
+            account = updated
             viewState.copy(
                 keyActions = getKeyActions(account),
                 backupActions = getBackupItems(account)

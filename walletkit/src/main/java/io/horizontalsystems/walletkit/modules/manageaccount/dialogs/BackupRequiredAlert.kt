@@ -1,5 +1,8 @@
 package io.horizontalsystems.walletkit.modules.manageaccount.dialogs
 
+import io.horizontalsystems.walletkit.modules.mpc.MpcVaultPage
+import io.horizontalsystems.walletkit.modules.mpc.VaultAction
+import io.horizontalsystems.walletkit.entities.AccountType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.viewModelScope
@@ -25,9 +28,11 @@ fun BackupRequiredAlert(navigation: HSNavigation) {
         if (alertAccount != null && !uiState.isLocked) {
             delay(1000)
             viewModel.onAlertShown()
-            navigation.slideFromBottom(
-                BackupRequiredSheet(BackupRequiredSheet.Input(alertAccount))
-            )
+            if (alertAccount.type is AccountType.MpcVault) {
+                navigation.slideFromRight(MpcVaultPage(VaultAction.Settings, alertAccount.id))
+            } else {
+                navigation.slideFromBottom(BackupRequiredSheet(BackupRequiredSheet.Input(alertAccount)))
+            }
         }
     }
 }
