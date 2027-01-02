@@ -26,19 +26,23 @@ data class DisplaySummary(
     val changeVerified: Boolean,
     val changeAmount: String,
     val changeAddress: String,
-    val details: List<Pair<String, String>>
-)
+    val details: List<Pair<String, String>>,
+    val additionalOutputs: List<Pair<String, String>> = emptyList()
+) {
+    val cosmosReview = CosmosReview.from(this)
+}
 
 internal suspend fun ThwalletMpcEngineInterface.verifyEnvelope(
     envelope: String,
     vault: VaultFile,
-    expected: List<ByteArray> = emptyList()
-): DisplaySummary = verifiedSummary(verify(envelope, vault), expected)
+    expected: List<ByteArray> = emptyList(),
+    singleSignature: Boolean = false
+): DisplaySummary = verifiedSummary(verify(envelope, vault), expected, singleSignature)
 
-internal fun verifiedSummary(verified: String, expected: List<ByteArray>): DisplaySummary {
+internal fun verifiedSummary(verified: String, expected: List<ByteArray>, singleSignature: Boolean = false): DisplaySummary {
     val review = verified.json()
     val inputs = review.getAsJsonArray("sighashes")
-    require(inputs.size() > 0)
+    require(inputs.size() > 0 && (!singleSignature || inputs.size() == 1))
     if (expected.isNotEmpty()) {
         require(expected.size == inputs.size() && expected.indices.all { i ->
             val bytes = inputs[i].asJsonArray.map { it.asInt.also { b -> require(b in 0..255) }.toByte() }.toByteArray()
@@ -49,11 +53,14 @@ internal fun verifiedSummary(verified: String, expected: List<ByteArray>): Displ
         require(get("change_verified").asBoolean || (str("change_amount").isEmpty() && str("change_address").isEmpty())) {
             "The change output could not be verified"
         }
+        fun rows(field: String) = getAsJsonArray(field).map {
+            val pair = it.asJsonArray
+            require(pair.size() == 2)
+            pair[0].asString to pair[1].asString
+        }
         DisplaySummary(str("chain_id"), str("to"), str("amount"), str("asset"), str("memo"),
             str("fee"), str("action"), get("change_verified").asBoolean, str("change_amount"),
-            str("change_address"), listOf("details", "additional_outputs").flatMap { field ->
-                getAsJsonArray(field).map { it.asJsonArray[0].asString to it.asJsonArray[1].asString }
-            })
+            str("change_address"), rows("details"), rows("additional_outputs"))
     }
 }
 
@@ -78,6 +85,7 @@ class MpcApproval internal constructor(
     val summary: DisplaySummary,
     private val vault: VaultFile,
     private val request: MpcSigningRequest? = null,
+    val returnsRelayReceipt: Boolean = false,
     private val sign: suspend (VaultFile, (String) -> Unit) -> List<MpcSignature>
 ) : AutoCloseable {
     private val consumed = AtomicBoolean()
@@ -193,15 +201,17 @@ class MpcCosignController internal constructor(
         val (info, vault) = store.signingSnapshot(record, password)
         val signers = invite.signers
         require(signers.size == info.record.threshold && invite.threshold == info.record.threshold &&
-            signers.map { info.parties[it] } == invite.peers && info.localIndex in signers.drop(1))
+            signers.map { info.parties[it] } == invite.peers && info.localIndex in signers)
         val protocol = MpcSigningProtocol(engine, invite, info.parties[info.localIndex])
         val (envelope, summary) = ceremony.session(invite) { protocol.review(it, vault) }
-        MpcApproval(summary, VaultFile(vault.file, password.copyOf())) { local, _ ->
+        MpcApproval(summary, VaultFile(vault.file, password.copyOf()),
+            returnsRelayReceipt = protocol.isRelayLead) { local, _ ->
             check(committed.compareAndSet(false, true)) { "A co-signing operation is already running" }
             try {
                 ceremony.session(invite) {
-                    check(store.export(record.vaultId).contentEquals(local.file)) { "Vault rotated after review" }
-                    protocol.approveAndSign(it, local, envelope)
+                    protocol.approveAndSign(it, local, envelope) {
+                        check(store.export(record.vaultId).contentEquals(local.file)) { "Vault rotated after review" }
+                    }
                 }
             } finally {
                 committed.value = false

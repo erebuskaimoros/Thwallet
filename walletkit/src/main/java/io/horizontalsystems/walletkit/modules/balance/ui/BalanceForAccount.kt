@@ -48,6 +48,7 @@ import io.horizontalsystems.walletkit.modules.walletconnect.WCErrorNoAccountShee
 import io.horizontalsystems.walletkit.modules.walletconnect.WCManager
 import io.horizontalsystems.walletkit.modules.walletconnect.list.WalletConnectListViewModel
 import io.horizontalsystems.walletkit.modules.walletconnect.list.ui.WCInvalidUrlBottomSheet
+import io.horizontalsystems.walletkit.mpc.MpcInvitation
 import io.horizontalsystems.walletkit.ui.compose.TranslatableString
 import io.horizontalsystems.walletkit.ui.compose.components.MenuItem
 import io.horizontalsystems.walletkit.uiv3.components.HSScaffold
@@ -76,8 +77,8 @@ fun BalanceForAccount(
         rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == Activity.RESULT_OK) {
                 val code = result.data?.getStringExtra(ModuleField.SCAN_ADDRESS).orEmpty()
-                if (code.startsWith("thwallet://mpc?")) {
-                    val action = if (code.startsWith("thwallet://mpc?type=sign&")) VaultAction.Cosign else VaultAction.Join
+                if (code.startsWith(MpcInvitation.PREFIX)) {
+                    val action = if (MpcInvitation.isSigningQr(code)) VaultAction.Cosign else VaultAction.Join
                     navigation.slideFromRight(MpcVaultPage(action).also { it.scanned = code })
                 } else viewModel.handleScannedData(code)
             }

@@ -19,12 +19,51 @@ class MpcInvitation internal constructor(
     val operation: String,
     val sessionId: String,
     val endpoint: String,
-    internal val data: JsonObject
+    internal val data: JsonObject,
+    internal val isRelay: Boolean
 ) {
+    companion object {
+        const val PREFIX = "thwallet://mpc?"
+        private const val SIGN = "type=sign&"
+
+        fun isSigningQr(qr: String) = qr.startsWith(PREFIX + SIGN) || qr.startsWith(PREFIX + "&" + SIGN)
+
+        internal suspend fun decode(
+            input: String, engine: ThwalletMpcEngineInterface, transport: MpcTransportConfig
+        ): MpcInvitation {
+            require(input.length <= 8192 && input.startsWith(PREFIX))
+            // Native code compares against its exact re-encoding on every session call.
+            // Only insert its leading separator. Never decode or reorder query fields.
+            val qr = if (input.startsWith(PREFIX + SIGN)) PREFIX + "&" + input.drop(PREFIX.length) else input
+            val bytes = qr.encodeToByteArray()
+            require(bytes.size <= 8192)
+            val parsed = engine.invitation(bytes).json()
+            val endpoint = parsed.str("endpoint")
+            when (transport) {
+                is MpcTransportConfig.Relay -> require(parsed.str("mode") == "Relay" && endpoint == transport.baseUrl)
+                MpcTransportConfig.LocalLan -> {
+                    val uri = URI(endpoint)
+                    require(parsed.str("mode") == "LocalLan" && uri.scheme == "http" &&
+                        uri.port in 1..65535 && uri.rawPath.isEmpty() && uri.rawUserInfo == null &&
+                        uri.rawFragment == null && uri.rawQuery == null &&
+                        uri.host?.matches(Regex("""(\d{1,3}\.){3}\d{1,3}""")) == true &&
+                        InetAddress.getByName(uri.host).let { it.isSiteLocalAddress && it.hostAddress == uri.host })
+                }
+            }
+            return MpcInvitation(qr, parsed.str("operation"), parsed.str("session"), endpoint,
+                parsed.bytes("context").decodeToString(throwOnInvalidSequence = true).json(),
+                isRelay = transport is MpcTransportConfig.Relay)
+        }
+    }
+
     internal val envelopeId get() = "$sessionId:envelope"
     internal val epochId get() = "$sessionId:epoch"
+    internal val signatureId get() = "$sessionId-signature"
+    internal fun canCosign(deviceId: String) =
+        operation == "sign" && deviceId in peers && (isRelay || deviceId != peers.first())
+
     internal fun approvalId(deviceId: String): String {
-        require(operation == "sign" && deviceId in peers.drop(1))
+        require(canCosign(deviceId))
         return "$sessionId:approve:$deviceId"
     }
 
@@ -39,7 +78,8 @@ class MpcInvitation internal constructor(
         require(sessionId.matches(Regex("[a-zA-Z0-9_-]{1,96}")))
         when (operation) {
             "keygen" -> require(vaultId == null && signers.isEmpty() && !data.has("rotation") && fingerprint == null)
-            "sign" -> require(vaultId != null && signers.size == threshold && !data.has("rotation") && fingerprint != null)
+            "sign" -> require(vaultId != null && signers.size == threshold && peers.size == threshold &&
+                !data.has("rotation") && fingerprint != null)
             "reshare" -> {
                 val plan = data.getAsJsonObject("rotation")
                 require(vaultId != null && signers.isEmpty() && fingerprint != null)
@@ -81,22 +121,7 @@ internal class MpcCeremony(
         }
 
     suspend fun parse(qr: String): MpcInvitation = withContext(Dispatchers.IO) {
-        require(qr.length <= 8192 && qr.startsWith("thwallet://mpc?"))
-        val parsed = engine.invitation(qr.encodeToByteArray()).json()
-        val endpoint = parsed.str("endpoint")
-        when (val config = transport) {
-            is MpcTransportConfig.Relay -> require(parsed.str("mode") == "Relay" && endpoint == config.baseUrl)
-            MpcTransportConfig.LocalLan -> {
-                val uri = URI(endpoint)
-                require(parsed.str("mode") == "LocalLan" && uri.scheme == "http" &&
-                    uri.port in 1..65535 && uri.rawPath.isEmpty() && uri.rawUserInfo == null &&
-                    uri.rawFragment == null && uri.rawQuery == null &&
-                    uri.host?.matches(Regex("""(\d{1,3}\.){3}\d{1,3}""")) == true &&
-                    InetAddress.getByName(uri.host).let { it.isSiteLocalAddress && it.hostAddress == uri.host })
-            }
-        }
-        MpcInvitation(qr, parsed.str("operation"), parsed.str("session"), endpoint,
-            parsed.bytes("context").decodeToString(throwOnInvalidSequence = true).json())
+        MpcInvitation.decode(qr, engine, transport)
             .also { require(store.deviceId() in it.peers) { "This device is not on the roster" } }
     }
 

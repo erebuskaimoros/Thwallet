@@ -44,6 +44,7 @@ import io.horizontalsystems.walletkit.core.LocalNetworkPermissionEffect
 import io.horizontalsystems.walletkit.core.utils.ModuleField
 import io.horizontalsystems.walletkit.entities.mpcCoordinator
 import io.horizontalsystems.walletkit.mpc.MpcLanDiscovery
+import io.horizontalsystems.walletkit.mpc.MpcReceiptDeliveryException
 import io.horizontalsystems.walletkit.mpc.MpcTransportConfig
 import io.horizontalsystems.walletkit.modules.qrscanner.QRScannerActivity
 import io.horizontalsystems.walletkit.ui.compose.ComposeAppTheme
@@ -83,6 +84,8 @@ internal class VaultTask(private val scope: CoroutineScope) {
                 block()
             } catch (cancel: CancellationException) {
                 throw cancel
+            } catch (_: MpcReceiptDeliveryException) {
+                errorRes = R.string.MpcVault_ReceiptDeliveryError
             } catch (_: Exception) {
                 errorRes = if (approve) R.string.MpcVault_SigningError
                     else R.string.MpcVault_Error
